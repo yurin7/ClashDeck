@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:path_provider/path_provider.dart';
 
@@ -11,6 +13,12 @@ class AppPrefs {
 
   final File _file;
   final Map<String, Object?> _data;
+  Future<void> _writeQueue = Future<void>.value();
+  static final Random _rand = Random();
+  static int _tmpCounter = 0;
+
+  static String? _str(Object? v) => v is String ? v : null;
+  static bool? _bool(Object? v) => v is bool ? v : null;
 
   static const _fileName = 'app_prefs.json';
 
@@ -30,20 +38,17 @@ class AppPrefs {
     return AppPrefs._(file, Map<String, Object?>.from(data));
   }
 
-  String? get activeProfile => _data['activeProfile'] as String?;
+  String? get activeProfile => _str(_data['activeProfile']);
 
   DateTime? get lastSubscriptionUpdate {
-    final raw = _data['lastSubscriptionUpdate'] as String?;
+    final raw = _str(_data['lastSubscriptionUpdate']);
     return raw == null ? null : DateTime.tryParse(raw);
   }
 
   Future<void> setActiveProfile(String? fileName) =>
       _put('activeProfile', fileName);
 
-  String? get windowsTunStack {
-    final value = _data['windowsTunStack'];
-    return value is String ? value : null;
-  }
+  String? get windowsTunStack => _str(_data['windowsTunStack']);
 
   Future<void> setWindowsTunStack(String? stack) =>
       _put('windowsTunStack', stack);
@@ -52,7 +57,7 @@ class AppPrefs {
       _put('lastSubscriptionUpdate', time?.toIso8601String());
 
   /// 在线规则集是否自动更新。默认开。
-  bool get ruleAutoUpdate => _data['ruleAutoUpdate'] as bool? ?? true;
+  bool get ruleAutoUpdate => _bool(_data['ruleAutoUpdate']) ?? true;
 
   /// 自动更新间隔（小时）。只认 12 / 24 / 168，其它值按 24。
   int get ruleUpdateIntervalHours {
@@ -70,14 +75,14 @@ class AppPrefs {
   // ------------------------------------------------------------ 检查更新（全局）
 
   /// 是否在启动后自动检查更新。默认关（用户要求「不自动联网」）。
-  bool get updateAutoCheck => _data['updateAutoCheck'] as bool? ?? false;
+  bool get updateAutoCheck => _bool(_data['updateAutoCheck']) ?? false;
 
   Future<void> setUpdateAutoCheck(bool enabled) =>
       _put('updateAutoCheck', enabled);
 
   /// 上次自动检查的时间（24h 节流用）。
   DateTime? get lastUpdateCheckAt {
-    final raw = _data['lastUpdateCheckAt'] as String?;
+    final raw = _str(_data['lastUpdateCheckAt']);
     return raw == null ? null : DateTime.tryParse(raw);
   }
 
@@ -85,7 +90,7 @@ class AppPrefs {
       _put('lastUpdateCheckAt', time?.toIso8601String());
 
   /// 已经弹过提示的版本（同一版本只弹一次）。
-  String? get lastNotifiedVersion => _data['lastNotifiedVersion'] as String?;
+  String? get lastNotifiedVersion => _str(_data['lastNotifiedVersion']);
 
   Future<void> setLastNotifiedVersion(String? version) =>
       _put('lastNotifiedVersion', version);
@@ -114,7 +119,7 @@ class AppPrefs {
 
   /// 上次测速时间（用于测速卡「上次测速 · 时间」与 NodeRow 状态）。
   DateTime? lastLatencyAt(String profile) {
-    final raw = _data[_lastLatencyKey(profile)] as String?;
+    final raw = _str(_data[_lastLatencyKey(profile)]);
     return raw == null ? null : DateTime.tryParse(raw);
   }
 
@@ -128,21 +133,16 @@ class AppPrefs {
       _data[_latencyKey(profile, entry.key)] = entry.value ?? -1;
     }
     _data[_lastLatencyKey(profile)] = (at ?? DateTime.now()).toIso8601String();
-    try {
-      await _file.writeAsString(jsonEncode(_data), flush: true);
-    } catch (_) {
-      // 写失败只影响下次展示，不影响当前会话。
-    }
+    await _flush();
   }
 
   // ------------------------------------------------------------ 下载测速线路
 
   /// 测速线路名（`fast` / `google` / `github` / `custom`），默认 fast。
-  String get speedTestSourceName =>
-      _data['speedTestSource'] as String? ?? 'fast';
+  String get speedTestSourceName => _str(_data['speedTestSource']) ?? 'fast';
 
   /// 自定义测速地址（仅线路为 custom 时有意义）。
-  String get speedTestCustomUrl => _data['speedTestCustomUrl'] as String? ?? '';
+  String get speedTestCustomUrl => _str(_data['speedTestCustomUrl']) ?? '';
 
   Future<void> setSpeedTestSourceName(String value) =>
       _put('speedTestSource', value);
@@ -156,10 +156,23 @@ class AppPrefs {
     } else {
       _data[key] = value;
     }
-    try {
-      await _file.writeAsString(jsonEncode(_data), flush: true);
-    } catch (_) {
-      // 写失败只影响下次的默认选中，不影响当前会话。
-    }
+    await _flush();
+  }
+
+  Future<void> _flush() {
+    final payload = jsonEncode(_data);
+    return _writeQueue = _writeQueue.then((_) async {
+      try {
+        final parent = _file.parent;
+        if (!await parent.exists()) await parent.create(recursive: true);
+        final tmp = File(
+          '${_file.path}.${DateTime.now().microsecondsSinceEpoch}_${_tmpCounter++}_${_rand.nextInt(1 << 20)}.tmp',
+        );
+        await tmp.writeAsString(payload, flush: true);
+        await tmp.rename(_file.path);
+      } catch (_) {
+        // 写失败只影响下次的默认选中，不影响当前会话。
+      }
+    });
   }
 }

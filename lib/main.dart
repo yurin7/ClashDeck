@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'data/profile_store.dart';
 import 'ui/app_shell.dart';
+import 'ui/desktop_theme.dart';
 import 'ui/desktop_window.dart';
 import 'ui/desktop_workspace.dart';
 import 'ui/theme.dart';
@@ -39,7 +40,9 @@ class ClashDeckApp extends StatelessWidget {
       // 把这里改成 ThemeMode.system 即可（两套配色都已定义）。
       themeMode: ThemeMode.dark,
       theme: ClashDeckTheme.light(),
-      darkTheme: ClashDeckTheme.dark(),
+      darkTheme: Platform.isWindows
+          ? buildDesktopTheme()
+          : ClashDeckTheme.dark(),
       builder: Platform.isWindows
           ? (context, child) => DesktopWindowFrame(child: child)
           : null,

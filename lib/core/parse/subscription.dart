@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../model/profile.dart';
 import '../yaml/yaml_doc.dart';
@@ -38,7 +40,7 @@ class SubscriptionUsage {
       parts.add('总流量 ${formatBytes(t)}');
     }
     final e = expire;
-    if (e != null && e > 0) {
+    if (e != null && e > 0 && e <= 32503680000) {
       final when = DateTime.fromMillisecondsSinceEpoch(e * 1000);
       parts.add('到期 ${when.year}-${_two(when.month)}-${_two(when.day)}');
     }
@@ -184,6 +186,7 @@ Future<SubscriptionResult> fetchSubscription(
   HttpClient? client,
   Duration timeout = const Duration(seconds: 20),
   Map<String, String>? headers,
+  int maxBytes = 16 * 1024 * 1024,
 }) async {
   final uri = Uri.tryParse(url.trim());
   if (uri == null ||
@@ -205,10 +208,14 @@ Future<SubscriptionResult> fetchSubscription(
     headers?.forEach(request.headers.set);
 
     final response = await request.close().timeout(timeout);
-    final body = await response
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .join()
-        .timeout(timeout);
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in response.timeout(timeout)) {
+      builder.add(chunk);
+      if (builder.length > maxBytes) {
+        throw ConfigEditException('订阅内容太大（超过 ${maxBytes ~/ 1024 ~/ 1024} MB）');
+      }
+    }
+    final body = utf8.decode(builder.takeBytes(), allowMalformed: true);
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw ConfigEditException(
@@ -228,10 +235,20 @@ Future<SubscriptionResult> fetchSubscription(
         response.headers.value('subscription-userinfo'),
       ),
     );
+  } on ConfigEditException {
+    rethrow;
+  } on TimeoutException {
+    throw ConfigEditException('拉取订阅超时');
+  } on HandshakeException catch (e) {
+    throw ConfigEditException('订阅 TLS 握手失败：${e.message}');
+  } on TlsException catch (e) {
+    throw ConfigEditException('订阅 TLS 错误：${e.message}');
   } on SocketException catch (e) {
     throw ConfigEditException('连不上订阅地址：${e.message}');
   } on HttpException catch (e) {
     throw ConfigEditException('订阅请求失败：${e.message}');
+  } on IOException catch (e) {
+    throw ConfigEditException('订阅读取失败：$e');
   } on FormatException catch (e) {
     throw ConfigEditException('订阅地址格式不对：${e.message}');
   } finally {
@@ -251,12 +268,19 @@ String? _titleFrom(HttpHeaders headers) {
   }
   final disposition = headers.value('content-disposition');
   if (disposition != null) {
-    final match = RegExp(r'filename\*?=(?:UTF-8\x27\x27)?"?([^";]+)"?')
-        .firstMatch(disposition);
+    final match = RegExp(
+      r'filename\*?=(?:UTF-8\x27\x27)?"?([^";]+)"?',
+      caseSensitive: false,
+    ).firstMatch(disposition);
     final name = match?.group(1)?.trim();
     if (name != null && name.isNotEmpty) {
-      return Uri.decodeComponent(name)
-          .replaceAll(RegExp(r'\.(ya?ml|txt)$'), '');
+      String decoded;
+      try {
+        decoded = Uri.decodeComponent(name);
+      } on ArgumentError {
+        decoded = name;
+      }
+      return decoded.replaceAll(RegExp(r'\.(ya?ml|txt)$'), '');
     }
   }
   return null;

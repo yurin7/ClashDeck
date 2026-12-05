@@ -1,8 +1,8 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'desktop_hover.dart';
 import 'motion.dart';
+import 'theme.dart';
 
 const desktopCaptionHeight = 36.0;
 const _buttonWidth = 44.0;
@@ -17,12 +17,30 @@ class DesktopWindowFrame extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Overlay.wrap(
-    // The caption sits above the Navigator, so its tooltips need their own host.
-    child: Stack(
-      fit: StackFit.expand,
+    child: Column(
       children: [
-        ?child,
-        const Positioned(top: 0, right: 0, child: DesktopWindowCaption()),
+        SizedBox(
+          height: desktopCaptionHeight,
+          child: Material(
+            color: Theme.of(context).colorScheme.surfaceContainerLow,
+            child: Row(
+              children: [
+                const SizedBox(width: 14),
+                Image.asset(
+                  'assets/icon/app_icon.png',
+                  width: 19,
+                  height: 19,
+                  filterQuality: FilterQuality.low,
+                ),
+                const SizedBox(width: 8),
+                Text('ClashDeck', style: display(13, weight: 680)),
+                const Spacer(),
+                const DesktopWindowCaption(),
+              ],
+            ),
+          ),
+        ),
+        Expanded(child: child ?? const SizedBox.shrink()),
       ],
     ),
   );
@@ -42,7 +60,7 @@ class _DesktopWindowCaptionState extends State<DesktopWindowCaption> {
   void initState() {
     super.initState();
     _windowChannel.setMethodCallHandler((call) async {
-      if (call.method == 'maximized' && call.arguments is bool) {
+      if (mounted && call.method == 'maximized' && call.arguments is bool) {
         setState(() => _maximized = call.arguments as bool);
       }
     });
@@ -56,33 +74,21 @@ class _DesktopWindowCaptionState extends State<DesktopWindowCaption> {
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    return Material(
-      color: Theme.of(context).scaffoldBackgroundColor,
-      child: Padding(
-        padding: const EdgeInsets.only(top: 7),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _button(
-              '最小化',
-              Icons.remove,
-              () => _windowChannel.invokeMethod<void>('minimize'),
-            ),
-            _button(
-              _maximized ? '还原窗口' : '最大化',
-              _maximized ? Icons.filter_none : Icons.crop_square,
-              () => _windowChannel.invokeMethod<void>('toggleMaximize'),
-            ),
-            _button(
-              '关闭窗口',
-              Icons.close,
-              closeDesktopWindow,
-              error: colors.error,
-            ),
-          ],
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _button(
+          '最小化',
+          Icons.remove,
+          () => _windowChannel.invokeMethod<void>('minimize'),
         ),
-      ),
+        _button(
+          _maximized ? '还原窗口' : '最大化',
+          _maximized ? Icons.filter_none : Icons.crop_square,
+          () => _windowChannel.invokeMethod<void>('toggleMaximize'),
+        ),
+        _button('关闭窗口', Icons.close, closeDesktopWindow, close: true),
+      ],
     );
   }
 
@@ -90,59 +96,41 @@ class _DesktopWindowCaptionState extends State<DesktopWindowCaption> {
     String tooltip,
     IconData icon,
     VoidCallback onPressed, {
-    Color? error,
+    bool close = false,
   }) {
     final colors = Theme.of(context).colorScheme;
-    final tint = error ?? colors.primary;
     final motion = Motion.of(context);
     final duration = motion.reduceMotion ? Duration.zero : motion.fast;
-    final radius = BorderRadius.circular(6);
     return SizedBox(
       width: _buttonWidth,
-      height: desktopCaptionHeight - 7,
-      child: DesktopHover(
-        borderRadius: radius,
-        color: tint,
-        intensity: 1.2,
-        child: IconButton(
-          onPressed: onPressed,
-          tooltip: tooltip,
-          icon: AnimatedSwitcher(
-            duration: duration,
-            switchInCurve: motion.enter,
-            transitionBuilder: (child, animation) => FadeTransition(
-              opacity: animation,
-              child: ScaleTransition(
-                scale: animation.drive(Tween(begin: 0.7, end: 1.0)),
-                child: child,
-              ),
-            ),
-            child: Icon(icon, key: ValueKey(icon), size: 15),
-          ),
-          style: ButtonStyle(
-            padding: const WidgetStatePropertyAll(EdgeInsets.zero),
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            foregroundColor: WidgetStateProperty.resolveWith((states) {
-              return states.contains(WidgetState.hovered)
-                  ? error ?? colors.onSurface
-                  : colors.onSurfaceVariant;
-            }),
-            overlayColor: WidgetStateProperty.resolveWith((states) {
-              return states.contains(WidgetState.pressed)
-                  ? tint.withValues(alpha: 0.25)
-                  : Colors.transparent;
-            }),
-            shape: WidgetStatePropertyAll(
-              RoundedRectangleBorder(borderRadius: radius),
-            ),
-            side: WidgetStateProperty.resolveWith((states) {
-              return states.contains(WidgetState.focused)
-                  ? BorderSide(color: tint.withValues(alpha: 0.65))
-                  : BorderSide.none;
-            }),
-            splashFactory: NoSplash.splashFactory,
-            animationDuration: duration,
-          ),
+      height: desktopCaptionHeight,
+      child: IconButton(
+        onPressed: onPressed,
+        tooltip: tooltip,
+        icon: Icon(icon, size: 15),
+        style: ButtonStyle(
+          padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          foregroundColor: WidgetStateProperty.resolveWith((states) {
+            return states.contains(WidgetState.hovered)
+                ? Colors.white
+                : colors.onSurfaceVariant;
+          }),
+          overlayColor: WidgetStateProperty.resolveWith((states) {
+            final pressed = states.contains(WidgetState.pressed);
+            if (states.contains(WidgetState.focused)) {
+              return colors.primary.withValues(alpha: 0.23);
+            }
+            if (pressed || states.contains(WidgetState.hovered)) {
+              return close
+                  ? const Color(0xFFC42B3C)
+                  : colors.onSurface.withValues(alpha: pressed ? 0.16 : 0.09);
+            }
+            return Colors.transparent;
+          }),
+          shape: const WidgetStatePropertyAll(RoundedRectangleBorder()),
+          splashFactory: NoSplash.splashFactory,
+          animationDuration: duration,
         ),
       ),
     );

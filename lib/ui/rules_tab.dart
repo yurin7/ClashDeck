@@ -7,6 +7,7 @@ import '../core/edit/config_ops.dart';
 import '../core/edit/import_plan.dart';
 import '../core/edit/import_rules.dart';
 import '../core/edit/online_import.dart';
+import '../core/edit/rule_labels.dart';
 import '../core/edit/rule_layout.dart';
 import '../core/edit/rule_presets.dart';
 import '../core/edit/rule_targets.dart';
@@ -22,6 +23,7 @@ import '../state/editor_state.dart';
 import 'widgets/target_selector_field.dart';
 import 'rule_edit_dialog.dart';
 import 'dropdown.dart';
+import 'fields.dart';
 import 'rules/geo_import_sheet.dart';
 import 'rules/online_import_sheet.dart';
 import 'rules/rule_detail_dialog.dart';
@@ -34,11 +36,17 @@ import './widgets/delete_confirm.dart';
 import './widgets/busy_dialog.dart';
 
 class RulesTab extends StatefulWidget {
-  const RulesTab({super.key, required this.state, this.runtime});
+  const RulesTab({
+    super.key,
+    required this.state,
+    this.runtime,
+    this.searchFocus,
+  });
 
   final RuntimeController? runtime;
 
   final EditorState state;
+  final FocusNode? searchFocus;
 
   @override
   State<RulesTab> createState() => _RulesTabState();
@@ -46,6 +54,7 @@ class RulesTab extends StatefulWidget {
 
 class _RulesTabState extends State<RulesTab> {
   EditorState get s => widget.state;
+  String _query = '';
 
   /// 在线规则集的自动更新设置（默认开、24 小时）。
   bool _autoUpdate = true;
@@ -73,6 +82,12 @@ class _RulesTabState extends State<RulesTab> {
   void initState() {
     super.initState();
     unawaited(_loadRulePrefs());
+  }
+
+  @override
+  void dispose() {
+    _progress.dispose();
+    super.dispose();
   }
 
   String _formatCacheTime(DateTime at) {
@@ -513,8 +528,8 @@ class _RulesTabState extends State<RulesTab> {
       if (at == null) continue;
       if (latest == null || at.isAfter(latest)) latest = at;
     }
-    if (latest == null) return;
-    if (DateTime.now().difference(latest) < const Duration(hours: 12)) {
+    if (latest == null || _intervalHours <= 0) return;
+    if (DateTime.now().difference(latest) < Duration(hours: _intervalHours)) {
       return;
     }
     final stale = <RulePreset>[
@@ -705,6 +720,8 @@ class _RulesTabState extends State<RulesTab> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final desktop = theme.platform == TargetPlatform.windows;
+    final searching = desktop && _query.isNotEmpty;
+    final groupNames = {for (final g in s.profile.groups) g.name};
     final sections = [
       (
         title: '本地精确规则',
@@ -745,51 +762,54 @@ class _RulesTabState extends State<RulesTab> {
     ];
     return CustomScrollView(
       slivers: [
-        for (final (index, section) in sections.indexed) ...[
-          if (index > 0)
+        for (final (index, section) in sections.indexed)
+          if (!searching || section.rules.isNotEmpty) ...[
+            if (index > 0)
+              if (desktop)
+                const SliverToBoxAdapter(child: SizedBox(height: Insets.md))
+              else
+                _zoneDivider(scheme),
             if (desktop)
-              const SliverToBoxAdapter(child: SizedBox(height: Insets.md))
-            else
-              _zoneDivider(scheme),
-          if (desktop)
-            SliverToBoxAdapter(
-              child: _buildDesktopZoneHeader(
-                context,
-                title: section.title,
-                subtitle: section.subtitle,
-                count: section.rules.length,
-                zone: section.zone,
-                open: section.open,
-                onToggle: section.toggle,
-                onAdd: section.add,
-              ),
-            )
-          else
-            SliverPersistentHeader(
-              pinned: true,
-              delegate: _ZoneHeaderDelegate(
-                background: scheme.surface,
-                child: _buildZoneHeader(
+              SliverToBoxAdapter(
+                child: _buildDesktopZoneHeader(
                   context,
                   title: section.title,
-                  rules: section.rules,
+                  subtitle: section.subtitle,
+                  count: section.rules.length,
                   zone: section.zone,
-                  open: section.open,
-                  onToggle: section.toggle,
+                  open: searching || section.open,
+                  onToggle: searching ? null : section.toggle,
                   onAdd: section.add,
                 ),
+              )
+            else
+              SliverPersistentHeader(
+                pinned: true,
+                delegate: _ZoneHeaderDelegate(
+                  background: scheme.surface,
+                  child: _buildZoneHeader(
+                    context,
+                    title: section.title,
+                    rules: section.rules,
+                    zone: section.zone,
+                    open: section.open,
+                    onToggle: section.toggle,
+                    onAdd: section.add,
+                  ),
+                ),
               ),
-            ),
-          if (section.open)
-            ..._zoneSlivers(
-              context,
-              subtitle: section.subtitle,
-              rules: section.rules,
-              zone: section.zone,
-              onlineOpen: section.zone == RuleZone.online,
-              terminalLate: terminalLate,
-            ),
-        ],
+            if (searching || section.open)
+              ..._zoneSlivers(
+                context,
+                subtitle: section.subtitle,
+                rules: section.rules,
+                zone: section.zone,
+                onlineOpen: section.zone == RuleZone.online,
+                groupNames: groupNames,
+                terminalLate: terminalLate,
+                searching: searching,
+              ),
+          ],
       ],
     );
   }
@@ -801,7 +821,7 @@ class _RulesTabState extends State<RulesTab> {
     required int count,
     required RuleZone zone,
     required bool open,
-    required VoidCallback onToggle,
+    required VoidCallback? onToggle,
     VoidCallback? onAdd,
   }) {
     final scheme = Theme.of(context).colorScheme;
@@ -827,12 +847,14 @@ class _RulesTabState extends State<RulesTab> {
                 hoverColor: scheme.primary.withValues(alpha: 0.06),
                 child: Row(
                   children: [
-                    Icon(
-                      open ? Icons.expand_more : Icons.chevron_right,
-                      size: 16,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: Insets.sm),
+                    if (onToggle != null) ...[
+                      Icon(
+                        open ? Icons.expand_more : Icons.chevron_right,
+                        size: 16,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: Insets.sm),
+                    ],
                     Container(
                       width: 32,
                       height: 32,
@@ -972,7 +994,9 @@ class _RulesTabState extends State<RulesTab> {
     required List<RuleEntry> rules,
     required RuleZone zone,
     required bool onlineOpen,
+    required Set<String> groupNames,
     bool terminalLate = false,
+    bool searching = false,
   }) {
     final desktop = Theme.of(context).platform == TargetPlatform.windows;
     return [
@@ -1000,6 +1024,17 @@ class _RulesTabState extends State<RulesTab> {
             ),
           ),
         )
+      else if (searching)
+        SliverList.builder(
+          itemCount: rules.length,
+          itemBuilder: (context, i) => _buildRuleRow(
+            context,
+            rules[i],
+            i,
+            groupNames: groupNames,
+            reorderable: false,
+          ),
+        )
       else
         SliverReorderableList(
           itemCount: rules.length,
@@ -1009,7 +1044,8 @@ class _RulesTabState extends State<RulesTab> {
             final to = rules[newIndex].index;
             if (!s.moveRule(from, to)) _fail();
           },
-          itemBuilder: (context, i) => _buildRuleRow(context, rules[i], i),
+          itemBuilder: (context, i) =>
+              _buildRuleRow(context, rules[i], i, groupNames: groupNames),
         ),
       SliverToBoxAdapter(
         child: SizedBox(height: desktop ? Insets.xs : Insets.md),
@@ -1061,7 +1097,13 @@ class _RulesTabState extends State<RulesTab> {
     );
   }
 
-  Widget _buildRuleRow(BuildContext context, RuleEntry rule, int i) {
+  Widget _buildRuleRow(
+    BuildContext context,
+    RuleEntry rule,
+    int i, {
+    required Set<String> groupNames,
+    bool reorderable = true,
+  }) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final desktop = theme.platform == TargetPlatform.windows;
@@ -1081,31 +1123,33 @@ class _RulesTabState extends State<RulesTab> {
       trailing: _cacheTrailing(context, rule),
       onRefresh: _refreshFor(rule),
       onDelete: desktop ? () => _confirmDelete(rule) : null,
-      dragHandle: ReorderableDragStartListener(
-        index: i,
-        child: MouseRegion(
-          cursor: SystemMouseCursors.grab,
-          child: Padding(
-            padding: const EdgeInsets.all(Insets.xs),
-            child: desktop
-                ? Tooltip(
-                    message: '拖动排序',
-                    child: Row(
-                      children: [
-                        handle,
-                        const SizedBox(width: 3),
-                        Flexible(child: ordinal),
-                      ],
-                    ),
-                  )
-                : Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [handle, ordinal],
-                  ),
-          ),
-        ),
-      ),
-      groupNames: {for (final g in s.profile.groups) g.name},
+      dragHandle: !reorderable
+          ? null
+          : ReorderableDragStartListener(
+              index: i,
+              child: MouseRegion(
+                cursor: SystemMouseCursors.grab,
+                child: Padding(
+                  padding: const EdgeInsets.all(Insets.xs),
+                  child: desktop
+                      ? Tooltip(
+                          message: '拖动排序',
+                          child: Row(
+                            children: [
+                              handle,
+                              const SizedBox(width: 3),
+                              Flexible(child: ordinal),
+                            ],
+                          ),
+                        )
+                      : Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [handle, ordinal],
+                        ),
+                ),
+              ),
+            ),
+      groupNames: groupNames,
       onTap: () => showRuleDetailDialog(
         context,
         rule: rule,
@@ -1187,12 +1231,20 @@ class _RulesTabState extends State<RulesTab> {
   Widget build(BuildContext context) {
     final rules = s.profile.rules;
     final theme = Theme.of(context);
+    final desktop = theme.platform == TargetPlatform.windows;
+    final searching = desktop && _query.isNotEmpty;
     final scheme = theme.colorScheme;
     final local = <RuleEntry>[];
     final online = <RuleEntry>[];
     final geo = <RuleEntry>[];
     final terminal = <RuleEntry>[];
     for (final rule in rules) {
+      if (searching &&
+          !'${rule.raw} ${ruleDisplayTitle(rule)}'.toLowerCase().contains(
+            _query,
+          )) {
+        continue;
+      }
       switch (ruleZoneOf(rule.raw)) {
         case RuleZone.local:
           local.add(rule);
@@ -1213,7 +1265,9 @@ class _RulesTabState extends State<RulesTab> {
       terminal: terminal,
       terminalLate: terminalLate,
     );
-    if (theme.platform == TargetPlatform.windows) {
+    if (desktop) {
+      final matches =
+          local.length + online.length + geo.length + terminal.length;
       return Align(
         alignment: Alignment.topCenter,
         child: ConstrainedBox(
@@ -1224,18 +1278,41 @@ class _RulesTabState extends State<RulesTab> {
               children: [
                 Row(
                   children: [
-                    Expanded(
-                      child: Text(
-                        '${rules.length} 条规则',
-                        style: display(16, weight: 650),
+                    Flexible(
+                      child: SizedBox(
+                        width: 280,
+                        child: AppTextField(
+                          focusNode: widget.searchFocus,
+                          hint: '搜索规则、域名或目标',
+                          prefixIcon: const Icon(Icons.search, size: 17),
+                          onChanged: (value) => setState(
+                            () => _query = value.trim().toLowerCase(),
+                          ),
+                        ),
                       ),
                     ),
-                    const DesktopRuleLegend(),
+                    const SizedBox(width: 12),
+                    Text(
+                      searching
+                          ? '$matches / ${rules.length} 条规则'
+                          : '${rules.length} 条规则',
+                      style: hintStyle(context),
+                    ),
+                    const Spacer(),
                   ],
                 ),
                 const SizedBox(height: Insets.xs),
                 const DesktopRuleTableHeader(),
-                Expanded(child: list),
+                Expanded(
+                  child: searching && matches == 0
+                      ? const Center(
+                          child: EmptyHint(
+                            icon: Icons.search_off,
+                            title: '没有匹配的规则',
+                          ),
+                        )
+                      : list,
+                ),
               ],
             ),
           ),
@@ -1265,16 +1342,7 @@ class _RulesTabState extends State<RulesTab> {
             ],
           ),
         ),
-        Expanded(
-          child: rules.isEmpty
-              ? EmptyHint(
-                  icon: Icons.rule_outlined,
-                  title: '还没有规则',
-                  message: '内核按从上到下的顺序匹配，最后用一条 MATCH 兜底。',
-                  compact: true,
-                )
-              : list,
-        ),
+        Expanded(child: list),
       ],
     );
   }

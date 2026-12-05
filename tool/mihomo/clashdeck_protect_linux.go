@@ -22,7 +22,17 @@ func registerClashDeckSocketProtection() struct{} {
 		if name == "" {
 			return fmt.Errorf("empty VPN socket protection endpoint")
 		}
-		dialer.DefaultSocketHook = func(_, _ string, raw syscall.RawConn) error {
+		dialer.DefaultSocketHook = func(_, address string, raw syscall.RawConn) error {
+			host, _, splitErr := net.SplitHostPort(address)
+			if splitErr != nil {
+				host = address
+			}
+			if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+				return nil
+			}
+			if host == "localhost" {
+				return nil
+			}
 			var err error
 			if controlErr := raw.Control(func(fd uintptr) { err = requestSocketProtection(name, fd) }); controlErr != nil {
 				return controlErr

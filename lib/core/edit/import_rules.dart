@@ -124,6 +124,10 @@ RuleImportOutcome importRules(
   // 2) 再合并策略组（成员里引用了不存在的节点/组就跳过）。
   final groupsAdded = <String>[];
   final groupsMerged = <String>[];
+  final batchGroupNames = {
+    for (final g in groupMaps)
+      if ('${g['name'] ?? ''}'.trim().isNotEmpty) '${g['name']}'.trim(),
+  };
   for (final group in groupMaps) {
     final name = '${group['name'] ?? ''}'.trim();
     final type = '${group['type'] ?? ''}'.trim();
@@ -138,7 +142,10 @@ RuleImportOutcome importRules(
       for (final member in declared) {
         final m = '$member'.trim();
         if (m.isEmpty) continue;
-        if (profile.proxy(m) != null || profile.group(m) != null) {
+        if (profile.proxy(m) != null ||
+            profile.group(m) != null ||
+            Profile.builtinTargets.contains(m) ||
+            batchGroupNames.contains(m)) {
           members.add(m);
         } else {
           warnings.add('「$name」的成员「$m」在当前配置里不存在，已跳过');
@@ -177,7 +184,7 @@ RuleImportOutcome importRules(
     }
     // 同一「类型 + 匹配内容」的旧行改目标，而不是再排一条：
     // first-match 下旧行会把新行永久遮住。
-    final parts = rule.split(',').map((p) => p.trim()).toList();
+    final parts = RuleEntry.splitRuleFields(rule);
     if (parts.length >= 3) {
       final retargeted = _retargetRule(next, parts[0], parts[1], parts[2]);
       if (retargeted != null) {
@@ -247,7 +254,7 @@ YamlDoc? _retargetRule(YamlDoc doc, String type, String key, String target) {
   List<int> matches(List<String> rules) {
     final hits = <int>[];
     for (var i = 0; i < rules.length; i++) {
-      final parts = rules[i].split(',').map((p) => p.trim()).toList();
+      final parts = RuleEntry.splitRuleFields(rules[i]);
       if (parts.length < 3) continue;
       if (parts[0].toUpperCase() != wanted) continue;
       if (parts[1] != key) continue;
@@ -263,9 +270,9 @@ YamlDoc? _retargetRule(YamlDoc doc, String type, String key, String target) {
   // 历史配置里同一个 provider 可能已经留了多条（旧版不判重）。先改写第一条，
   // 再把其余重复行删掉：内核 first-match，重复行只会互相遮盖。
   final first = hits.first;
-  final parts = ConfigOps.ruleStrings(
-    Profile.from(next),
-  )[first].split(',').map((p) => p.trim()).toList();
+  final parts = RuleEntry.splitRuleFields(
+    ConfigOps.ruleStrings(Profile.from(next))[first],
+  );
   final changed = parts[2] != target;
   if (changed) {
     // 保留尾部参数（如 no-resolve）。
@@ -313,7 +320,7 @@ RuleImportOutcome insertRuleLines(
     }
     // 同一「类型 + 匹配内容」的旧行改目标，而不是再排一条：
     // first-match 下旧行会把新行永久遮住。
-    final parts = rule.split(',').map((p) => p.trim()).toList();
+    final parts = RuleEntry.splitRuleFields(rule);
     if (parts.length >= 3) {
       final retargeted = _retargetRule(next, parts[0], parts[1], parts[2]);
       if (retargeted != null) {
@@ -684,14 +691,16 @@ RuleImportOutcome importRuleProvider(
       if (useFile) {
         merged['type'] = 'file';
         merged['path'] = wantedPath;
-        // 换成 file 之后内核不该再联网，url / interval 一并清掉。
+        // 换成 file 之后内核不该再联网，url / interval / inline payload 一并清掉。
         merged.remove('url');
         merged.remove('interval');
+        merged.remove('payload');
       } else if (wantedUrl.isNotEmpty) {
         merged['type'] = 'http';
         merged['url'] = wantedUrl;
         merged['path'] = merged['path'] ?? './ruleset/$providerName.yaml';
         merged['interval'] = merged['interval'] ?? interval;
+        merged.remove('payload');
       }
       next = ConfigOps.setAtOrCreate(next, [
         'rule-providers',

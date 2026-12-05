@@ -6,9 +6,9 @@ import '../core/edit/group_status.dart';
 import '../core/edit/member_picker.dart';
 import '../core/model/profile.dart';
 import '../core/schema/group_schema.dart';
-import '../core/yaml/yaml_doc.dart';
 import '../runtime/runtime_controller.dart';
 import '../state/editor_state.dart';
+import 'desktop_controls.dart';
 import 'import_dialogs.dart';
 import 'dropdown.dart';
 import 'fields.dart';
@@ -47,6 +47,7 @@ class ProxyBoard extends StatefulWidget {
     this.onGroupSelection,
     this.cachedDelays = const <String, int?>{},
     this.desktop = false,
+    this.searchFocus,
   });
 
   final EditorState state;
@@ -69,6 +70,7 @@ class ProxyBoard extends StatefulWidget {
   /// 上次测速缓存（毫秒；null 表示超时），用于节点行副标题。
   final Map<String, int?> cachedDelays;
   final bool desktop;
+  final FocusNode? searchFocus;
 
   @override
   State<ProxyBoard> createState() => _ProxyBoardState();
@@ -415,39 +417,50 @@ class _ProxyBoardState extends State<ProxyBoard>
   }
 
   /// 芯片上的 ⋮：手机上唯一稳定可达的「编辑 / 移动 / 删除」入口。
-  Future<void> _showNodeActions(ProxyEntry node, {String? fromGroup}) async {
+  Future<void> _showNodeActions(
+    ProxyEntry node, {
+    String? fromGroup,
+    Offset? point,
+  }) async {
     final scheme = Theme.of(context).colorScheme;
-    final action = await showAppSheet<String>(
-      context,
-      body: (ctx) => Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ListTile(
-            leading: const Icon(Icons.edit_outlined),
-            title: const Text('编辑节点'),
-            onTap: () => Navigator.pop(ctx, 'edit'),
-          ),
-          ListTile(
-            leading: const Icon(Icons.drive_file_move_outline),
-            title: const Text('移动到…'),
-            subtitle: const Text('也可以长按芯片直接拖到目标组'),
-            onTap: () => Navigator.pop(ctx, 'move'),
-          ),
-          if (fromGroup != null)
-            ListTile(
-              leading: const Icon(Icons.remove_circle_outline),
-              title: Text('从「$fromGroup」移除'),
-              onTap: () => Navigator.pop(ctx, 'remove'),
+    final action = point != null
+        ? await showDesktopContextMenu<String>(context, point, const [
+            PopupMenuItem(value: 'edit', child: Text('编辑节点')),
+            PopupMenuItem(value: 'move', child: Text('移动到策略组…')),
+            PopupMenuDivider(),
+            PopupMenuItem(value: 'delete', child: Text('删除节点')),
+          ])
+        : await showAppSheet<String>(
+            context,
+            body: (ctx) => Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.edit_outlined),
+                  title: const Text('编辑节点'),
+                  onTap: () => Navigator.pop(ctx, 'edit'),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.drive_file_move_outline),
+                  title: const Text('移动到…'),
+                  subtitle: const Text('也可以长按芯片直接拖到目标组'),
+                  onTap: () => Navigator.pop(ctx, 'move'),
+                ),
+                if (fromGroup != null)
+                  ListTile(
+                    leading: const Icon(Icons.remove_circle_outline),
+                    title: Text('从「$fromGroup」移除'),
+                    onTap: () => Navigator.pop(ctx, 'remove'),
+                  ),
+                ListTile(
+                  leading: Icon(Icons.delete_outline, color: scheme.error),
+                  title: Text('删除节点', style: TextStyle(color: scheme.error)),
+                  subtitle: const Text('会同时从所有策略组里移除'),
+                  onTap: () => Navigator.pop(ctx, 'delete'),
+                ),
+              ],
             ),
-          ListTile(
-            leading: Icon(Icons.delete_outline, color: scheme.error),
-            title: Text('删除节点', style: TextStyle(color: scheme.error)),
-            subtitle: const Text('会同时从所有策略组里移除'),
-            onTap: () => Navigator.pop(ctx, 'delete'),
-          ),
-        ],
-      ),
-    );
+          );
     if (!mounted || action == null) return;
     switch (action) {
       case 'edit':
@@ -462,7 +475,9 @@ class _ProxyBoardState extends State<ProxyBoard>
   }
 
   Future<String?> _pickGroup({String title = '选择策略组'}) async {
-    final groups = s.profile.groups;
+    final groups = s.profile.groups
+        .where((g) => g.name != kAutoGroupName && !g.computedMembers)
+        .toList();
     if (groups.isEmpty) return null;
     return showSelectSheet<String>(
       context,
@@ -488,7 +503,14 @@ class _ProxyBoardState extends State<ProxyBoard>
   }
 
   Future<void> _moveDialog(ProxyEntry node, String? fromGroup) async {
-    final groups = s.profile.groups.where((g) => g.name != fromGroup).toList();
+    final groups = s.profile.groups
+        .where(
+          (g) =>
+              g.name != fromGroup &&
+              g.name != kAutoGroupName &&
+              !g.computedMembers,
+        )
+        .toList();
     if (groups.isEmpty) return;
     final target = await showSelectSheet<String>(
       context,
@@ -524,21 +546,28 @@ class _ProxyBoardState extends State<ProxyBoard>
     );
     if (spec == null || spec.name.isEmpty) return;
     // 成员完全由对话框里的两个勾选决定，不再按组类型隐式塞 DIRECT。
-    final members = <String>[
-      if (spec.withDirect) 'DIRECT',
-      if (spec.withReject) 'REJECT',
-    ];
-    if (!s.apply(
-      (d) => ConfigOps.addGroup(d, {
-        'name': spec.name,
-        'type': spec.type,
-      }, members: members),
-    )) {
+    final members = spec.type == 'relay'
+        ? const <String>[]
+        : <String>[
+            if (spec.withDirect) 'DIRECT',
+            if (spec.withReject) 'REJECT',
+          ];
+    final timed =
+        spec.type == 'url-test' ||
+        spec.type == 'fallback' ||
+        spec.type == 'load-balance';
+    final groupMap = <String, Object?>{
+      'name': spec.name,
+      'type': spec.type,
+      if (timed) ...{'url': kAutoGroupTestUrl, 'interval': kAutoGroupInterval},
+      if (spec.type == 'url-test') 'tolerance': kAutoGroupTolerance,
+    };
+    if (!s.apply((d) => ConfigOps.addGroup(d, groupMap, members: members))) {
       _fail();
       return;
     }
-    // 新组默认把第一个成员当作当前出口：DIRECT 默认勾选，所以新建后就是高亮的。
-    if (members.isNotEmpty) {
+    // 只有手动选择组才默认把第一个成员当作当前出口。
+    if (spec.type == 'select' && members.isNotEmpty) {
       await widget.onGroupSelection?.call(spec.name, members.first);
       if (mounted) setState(() {});
     }
@@ -553,31 +582,37 @@ class _ProxyBoardState extends State<ProxyBoard>
     if (result == null) return;
 
     final newName = result.name.trim();
-    var doc = s.doc;
-    try {
+    final timed =
+        result.type == 'url-test' ||
+        result.type == 'fallback' ||
+        result.type == 'load-balance';
+    final ok = s.apply((d) {
+      var doc = d;
       if (newName.isNotEmpty && newName != group.name) {
         doc = ConfigOps.renameGroup(doc, group.name, newName);
       }
       final changes = <String, Object?>{
         'type': result.type,
-        if (result.type == 'url-test' ||
-            result.type == 'fallback' ||
-            result.type == 'load-balance') ...{
+        if (timed) ...{
           'url': result.url.trim().isEmpty ? null : result.url.trim(),
           'interval': int.tryParse(result.interval.trim()),
+        } else ...{
+          'url': null,
+          'interval': null,
         },
+        if (result.type == 'url-test')
+          'tolerance': int.tryParse(result.tolerance.trim())
+        else
+          'tolerance': null,
         'hidden': result.hidden ? true : null,
       };
-      doc = ConfigOps.patchGroup(
+      return ConfigOps.patchGroup(
         doc,
         newName.isEmpty ? group.name : newName,
         changes,
       );
-      s.replaceText(doc.text);
-    } on ConfigEditException catch (e) {
-      s.lastError = e.message;
-      _fail();
-    }
+    });
+    if (!ok) _fail();
   }
 
   static String _groupTypeLabel(String t) => switch (t) {
@@ -672,6 +707,7 @@ class _ProxyBoardState extends State<ProxyBoard>
       approx: approx,
       currentName: selection[kDefaultGroupName],
       alwaysExpanded: widget.desktop,
+      searchFocus: widget.searchFocus,
       onTestAll: !canTest || profile.proxies.isEmpty
           ? null
           : () => _testNodes([for (final p in profile.proxies) p.name]),
@@ -680,6 +716,9 @@ class _ProxyBoardState extends State<ProxyBoard>
       onOpen: _editNode,
       onDelete: _deleteNode,
       onMenuNode: (n) => _showNodeActions(n),
+      onContextMenu: widget.desktop
+          ? (node, point) => _showNodeActions(node, point: point)
+          : null,
       onAdd: _addNode,
       onDrop: (data) {
         if (data.fromGroup == null) return;
@@ -703,14 +742,24 @@ class _ProxyBoardState extends State<ProxyBoard>
             onMove: (n, from) => _moveDialog(n, from),
             onDeleteNode: _deleteNode,
             onMenuNode: (n, from) => _showNodeActions(n, fromGroup: from),
-            selectedName: group.name == kAutoGroupName
-                ? null
-                : selection[group.name],
-            onSelectMember: group.name == kAutoGroupName
-                ? (_) => _toast('「自动选择」按测速结果自动选，不能手动切')
-                : widget.runtime == null && widget.onGroupSelection == null
-                ? null
-                : (name) => _selectNodeForGroup(group.name, name),
+            selectedName: group.type == 'select' ? selection[group.name] : null,
+            liveSelectedName: liveSelection?[group.name],
+            onSelectMember: group.type == 'select'
+                ? (widget.runtime == null && widget.onGroupSelection == null
+                      ? null
+                      : (name) => _selectNodeForGroup(group.name, name))
+                : switch (group.type) {
+                    'url-test' => (_) => _toast(
+                      '「${group.name}」按测速自动选择最低延迟节点，不能手动切',
+                    ),
+                    'fallback' => (_) => _toast(
+                      '「${group.name}」按顺序自动故障转移，不能手动切',
+                    ),
+                    'load-balance' => (_) => _toast(
+                      '「${group.name}」自动负载均衡，不能手动切',
+                    ),
+                    _ => null,
+                  },
             onRelayInsert: (node, index) {
               final from = group.members.length;
               if (!s.addGroupMember(
@@ -730,7 +779,13 @@ class _ProxyBoardState extends State<ProxyBoard>
             onDelete: () => _deleteGroup(group),
             onTestGroup: !canTest || group.members.isEmpty
                 ? null
-                : () => _testNodes([...group.members]),
+                : () => _testNodes([
+                    ...group.members,
+                    if (group.type == 'relay' &&
+                        group.members.length >= 2 &&
+                        _selectionRuntime != null)
+                      group.name,
+                  ]),
             testing: _testing,
             delays: {...widget.cachedDelays, ...?widget.runtime?.delays},
             approx: approx,
@@ -780,10 +835,14 @@ class _ProxyBoardState extends State<ProxyBoard>
                 _fail();
                 return;
               }
-              final runtime = _selectionRuntime;
-              await _selectNodeForGroup(group.name, name);
-              if (mounted && runtime == null) {
-                _toast('已加入并切换到「$name」');
+              if (group.type == 'select') {
+                final runtime = _selectionRuntime;
+                await _selectNodeForGroup(group.name, name);
+                if (mounted && runtime == null) {
+                  _toast('已加入并切换到「$name」');
+                }
+              } else if (mounted) {
+                _toast('已加入「${group.name}」');
               }
             },
             onRemove: (name) {
@@ -813,31 +872,34 @@ class _ProxyBoardState extends State<ProxyBoard>
     if (widget.desktop) {
       return LayoutBuilder(
         builder: (context, bounds) {
+          final groupList = ListView(
+            primary: false,
+            padding: const EdgeInsets.fromLTRB(16, 10, 20, 16),
+            children: policies,
+          );
+          final nodeList = Padding(
+            padding: const EdgeInsets.fromLTRB(18, 11, 12, 14),
+            child: nodes,
+          );
           if (bounds.maxWidth < 750) {
-            return ListView(
-              padding: const EdgeInsets.all(16),
-              children: [nodes, const SizedBox(height: 12), ...policies],
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(flex: 5, child: nodeList),
+                const Hairline(),
+                Expanded(flex: 6, child: groupList),
+              ],
             );
           }
           return Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               SizedBox(
-                width: bounds.maxWidth >= 1030 ? 328 : 292,
-                child: ListView(
-                  primary: false,
-                  padding: const EdgeInsets.fromLTRB(20, 16, 16, 20),
-                  children: [nodes],
-                ),
+                width: bounds.maxWidth >= 1030 ? 350 : 312,
+                child: nodeList,
               ),
               VerticalDivider(width: 1, color: scheme.outlineVariant),
-              Expanded(
-                child: ListView(
-                  primary: false,
-                  padding: const EdgeInsets.fromLTRB(18, 12, 20, 16),
-                  children: policies,
-                ),
-              ),
+              Expanded(child: groupList),
             ],
           );
         },
@@ -901,6 +963,7 @@ class _NodeListCard extends StatefulWidget {
     required this.onDrop,
     required this.onAdd,
     this.onMenuNode,
+    this.onContextMenu,
     this.delays = const <String, int?>{},
     this.approx = const <String>{},
     this.currentName,
@@ -908,6 +971,7 @@ class _NodeListCard extends StatefulWidget {
     this.testing = false,
     this.testProgress,
     this.alwaysExpanded = false,
+    this.searchFocus,
   });
 
   final List<ProxyEntry> nodes;
@@ -920,6 +984,8 @@ class _NodeListCard extends StatefulWidget {
 
   /// 手机上点行尾 ⋮ 打开操作表（编辑 / 移动 / 删除）。
   final void Function(ProxyEntry)? onMenuNode;
+  final void Function(ProxyEntry, Offset)? onContextMenu;
+  final FocusNode? searchFocus;
 
   /// 最近一次测速结果；`containsKey` 区分「未测速」与「超时」。
   final Map<String, int?> delays;
@@ -944,9 +1010,18 @@ class _NodeListCard extends StatefulWidget {
 
 class _NodeListCardState extends State<_NodeListCard> {
   bool _expanded = false;
+  final _search = TextEditingController();
+  final _scroll = ScrollController();
 
   /// 同一时刻只允许一行左滑展开。
   String? _swipedNode;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    _scroll.dispose();
+    super.dispose();
+  }
 
   String _delayText(String name) {
     final delays = widget.delays;
@@ -965,6 +1040,7 @@ class _NodeListCardState extends State<_NodeListCard> {
       onAcceptWithDetails: (d) => widget.onDrop(d.data),
       builder: (context, candidate, _) {
         final active = candidate.isNotEmpty;
+        if (widget.alwaysExpanded) return _desktopList(context, active);
         return AppCard(
           color: active ? scheme.primaryContainer : null,
           borderColor: _dropBorder(scheme, active),
@@ -1093,6 +1169,105 @@ class _NodeListCardState extends State<_NodeListCard> {
       },
     );
   }
+
+  Widget _desktopList(BuildContext context, bool dropActive) {
+    final colors = Theme.of(context).colorScheme;
+    final query = _search.text.trim().toLowerCase();
+    final nodes = [
+      for (final node in widget.nodes)
+        if (node.name.toLowerCase().contains(query) ||
+            node.type.toLowerCase().contains(query))
+          node,
+    ];
+    return DesktopPanel(
+      borderColor: dropActive ? colors.primary : null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 5, 6, 3),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    dropActive ? '松手移出策略组' : '节点列表',
+                    style: display(15, weight: 650),
+                  ),
+                ),
+                Text(
+                  '${nodes.length}',
+                  style: mono(11, color: colors.onSurfaceVariant),
+                ),
+                if (widget.onTestAll != null)
+                  IconButton(
+                    tooltip: widget.testProgress ?? '测速全部',
+                    onPressed: widget.testing ? null : widget.onTestAll,
+                    icon: const Icon(Icons.speed_outlined, size: 18),
+                  ),
+                IconButton(
+                  tooltip: '添加节点',
+                  onPressed: widget.onAdd,
+                  icon: const Icon(Icons.add, size: 19),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+            child: AppTextField(
+              controller: _search,
+              focusNode: widget.searchFocus,
+              hint: '搜索节点或协议',
+              prefixIcon: const Icon(Icons.search, size: 17),
+              onChanged: (_) => setState(() {}),
+            ),
+          ),
+          const Hairline(),
+          Expanded(
+            child: nodes.isEmpty
+                ? Center(
+                    child: Text(
+                      query.isEmpty ? '暂无节点' : '没有匹配的节点',
+                      style: hintStyle(context),
+                    ),
+                  )
+                : Scrollbar(
+                    controller: _scroll,
+                    child: ListView.builder(
+                      controller: _scroll,
+                      padding: const EdgeInsets.all(8),
+                      itemCount: nodes.length,
+                      itemExtent: 52,
+                      itemBuilder: (context, index) {
+                        final node = nodes[index];
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: NodeRow(
+                            key: ValueKey('node-row-${node.name}'),
+                            radius: 6,
+                            node: node,
+                            delayText: _delayText(node.name),
+                            selected: node.name == widget.currentName,
+                            open: false,
+                            onOpenChanged: (_) {},
+                            onTap: () => widget.onOpen(node),
+                            onMenu: widget.onMenuNode == null
+                                ? null
+                                : () => widget.onMenuNode!(node),
+                            onContextMenu: widget.onContextMenu == null
+                                ? null
+                                : (point) => widget.onContextMenu!(node, point),
+                            onDelete: () => widget.onDelete(node),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// 策略组区顶部的工具行：标题 + 「新建组」入口。
@@ -1145,6 +1320,7 @@ class _GroupCard extends StatelessWidget {
     this.onDropRule,
     this.onMenuNode,
     this.selectedName,
+    this.liveSelectedName,
     this.onSelectMember,
     this.isAuto = false,
     this.onTestGroup,
@@ -1171,6 +1347,9 @@ class _GroupCard extends StatelessWidget {
 
   /// 运行期这个组当前选中的节点名（用于高亮）。
   final String? selectedName;
+
+  /// 内核实时上报的选中节点名（用于非 select 组展示当前出口）。
+  final String? liveSelectedName;
 
   /// 非空时，点成员胶囊 = 让这个组改用该成员。
   ///
@@ -1208,31 +1387,17 @@ class _GroupCard extends StatelessWidget {
   /// 链式代理：链内调整顺序。
   final void Function(int from, int to)? onRelayReorder;
 
-  /// 当前实际出口：自动组按最低延迟推断，fallback 用运行时选中值。
+  /// 当前实际出口：select 用选中的成员，自动/故障转移优先延迟或运行时选中值。
   String? get _currentLabel {
-    if (group.type == 'load-balance') {
-      return group.members.isEmpty ? null : '自动均衡 · ${group.members.length} 节点';
+    if (group.type == 'relay') {
+      if (!delays.containsKey(group.name)) return null;
+      return '整链延迟 ${formatDelay(delays[group.name], approx: approx.contains(group.name))}';
     }
-    if (group.type != 'url-test' && group.type != 'fallback') {
-      return selectedName != null && group.members.contains(selectedName)
-          ? '当前 $selectedName'
-          : null;
-    }
-    String? best;
-    int? bestDelay;
-    for (final name in group.members) {
-      final delay = delays[name];
-      if (delay == null) continue;
-      if (bestDelay == null || delay < bestDelay) {
-        best = name;
-        bestDelay = delay;
-      }
-    }
-    best ??= selectedName != null && group.members.contains(selectedName)
-        ? selectedName
-        : null;
-    if (best == null) return null;
-    return group.type == 'url-test' ? '当前 $best · 最低延迟' : '当前 $best';
+    return groupCurrentLabel(
+      group: group,
+      delays: delays,
+      selectedName: group.type == 'select' ? selectedName : liveSelectedName,
+    );
   }
 
   @override
@@ -1248,8 +1413,9 @@ class _GroupCard extends StatelessWidget {
         : issue == GroupCardIssue.warning
         ? context.semantic.warn
         : null;
-    // 链式卡只接受链内插入，整卡不再是投放目标。
+    // 链式卡只接受链内插入，整卡不再是投放目标；自动选择和 computed 组只读。
     final isRelay = group.type == 'relay';
+    final readOnlyTarget = isAuto || group.computedMembers;
     final acceptsNested = acceptsGroupMembers(group);
 
     bool acceptsGroup(DragGroupData data, Profile profile) =>
@@ -1272,9 +1438,11 @@ class _GroupCard extends StatelessWidget {
                   targetGroup: group.name,
                   relay: isRelay,
                   alreadyMember: alreadyMember,
+                  readOnlyTarget: readOnlyTarget,
                 );
           final duplicate =
               !accept &&
+              !readOnlyTarget &&
               (data is DragNodeData || acceptsNested) &&
               shouldHintDuplicate(
                 fromGroup: data.fromGroup,
@@ -1293,7 +1461,7 @@ class _GroupCard extends StatelessWidget {
       onMove: (d) {
         final data = d.data;
         if (data is DragMemberData) {
-          if (data is DragGroupData && !acceptsNested) {
+          if (readOnlyTarget || (data is DragGroupData && !acceptsNested)) {
             dragState.clearHint();
             return;
           }
@@ -1315,6 +1483,7 @@ class _GroupCard extends StatelessWidget {
       onAcceptWithDetails: (d) {
         final data = d.data;
         if (data is DragMemberData) {
+          if (readOnlyTarget || isRelay) return;
           if (data is DragGroupData) {
             if (!acceptsGroup(data, state.profile)) return;
           } else if (data.fromGroup == group.name ||
@@ -1356,155 +1525,161 @@ class _GroupCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SlidableRow(
-                      open: swipeOpen,
-                      onOpenChanged: onSwipeOpenChanged,
-                      actionLabel: '删除',
-                      // 标题行在 AppCard 内：红块按卡片圆角裁，不越过行矩形。
-                      borderRadius: BorderRadius.all(Radiuses.card),
-                      onAction: onDelete,
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 32,
-                            height: 32,
-                            decoration: BoxDecoration(
-                              color: scheme.primary.withValues(alpha: 0.10),
-                              borderRadius: BorderRadius.circular(Radiuses.xs),
-                              border: Border.all(
-                                color: scheme.primary.withValues(alpha: 0.20),
+                    Builder(
+                      builder: (context) {
+                        final headerRow = Row(
+                          children: [
+                            Container(
+                              width: 32,
+                              height: 32,
+                              decoration: BoxDecoration(
+                                color: scheme.primary.withValues(alpha: 0.10),
+                                borderRadius: BorderRadius.circular(
+                                  Radiuses.xs,
+                                ),
+                                border: Border.all(
+                                  color: scheme.primary.withValues(alpha: 0.20),
+                                ),
+                              ),
+                              child: Icon(
+                                groupIcon(group.type),
+                                size: 20,
+                                color: scheme.primary,
                               ),
                             ),
-                            child: Icon(
-                              groupIcon(group.type),
-                              size: 20,
-                              color: scheme.primary,
-                            ),
-                          ),
-                          const SizedBox(width: Insets.md),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  group.name,
-                                  style: display(
-                                    16,
-                                    weight: 700,
-                                    letterSpacing: -0.2,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                const SizedBox(height: 4),
-                                if (group.type == 'relay')
+                            const SizedBox(width: Insets.md),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
                                   Text(
-                                    '整链 · ${group.members.length} 阶',
-                                    style: mono(
-                                      10.5,
-                                      color: scheme.onSurfaceVariant,
-                                      letterSpacing: 0.4,
-                                    ),
-                                  )
-                                else
-                                  Row(
-                                    children: [
-                                      if (isAuto)
-                                        Pill(
-                                          label: '自动测速',
-                                          color: scheme.tertiary,
-                                          dense: true,
-                                        )
-                                      else
-                                        Text(
-                                          group.typeLabel,
-                                          style: mono(
-                                            10.5,
-                                            color: scheme.onSurfaceVariant,
-                                            letterSpacing: 0.4,
-                                          ),
-                                        ),
-                                      Text(
-                                        ' · ${group.members.length} 成员',
-                                        style: mono(
-                                          10.5,
-                                          color: scheme.onSurfaceVariant,
-                                        ),
-                                      ),
-                                      if (group.computedMembers) ...[
-                                        const SizedBox(width: Insets.xs),
-                                        Pill(
-                                          label: '运行时决定',
-                                          color: scheme.tertiary,
-                                          dense: true,
-                                        ),
-                                      ],
-                                    ],
-                                  ),
-                                // 链式代理没有「当前节点」：选中的是整条链。
-                                if (currentLabel != null &&
-                                    group.type != 'relay') ...[
-                                  const SizedBox(height: 4),
-                                  // 单独一行，避免和类型/成员数挤在同一行被省略号截断。
-                                  Text(
-                                    currentLabel,
-                                    style: mono(
-                                      10.5,
-                                      color: scheme.primary,
-                                      weight: 600,
+                                    group.name,
+                                    style: display(
+                                      16,
+                                      weight: 700,
+                                      letterSpacing: -0.2,
                                     ),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                   ),
+                                  const SizedBox(height: 4),
+                                  if (group.type == 'relay')
+                                    Text(
+                                      '整链 · ${group.members.length} 阶',
+                                      style: mono(
+                                        10.5,
+                                        color: scheme.onSurfaceVariant,
+                                        letterSpacing: 0.4,
+                                      ),
+                                    )
+                                  else
+                                    Row(
+                                      children: [
+                                        if (isAuto)
+                                          Pill(
+                                            label: '自动测速',
+                                            color: scheme.tertiary,
+                                            dense: true,
+                                          )
+                                        else
+                                          Text(
+                                            group.typeLabel,
+                                            style: mono(
+                                              10.5,
+                                              color: scheme.onSurfaceVariant,
+                                              letterSpacing: 0.4,
+                                            ),
+                                          ),
+                                        Text(
+                                          ' · ${group.members.length} 成员',
+                                          style: mono(
+                                            10.5,
+                                            color: scheme.onSurfaceVariant,
+                                          ),
+                                        ),
+                                        if (group.computedMembers) ...[
+                                          const SizedBox(width: Insets.xs),
+                                          Pill(
+                                            label: '运行时决定',
+                                            color: scheme.tertiary,
+                                            dense: true,
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                  if (currentLabel != null) ...[
+                                    const SizedBox(height: 4),
+                                    // 单独一行，避免和类型/成员数挤在同一行被省略号截断。
+                                    Text(
+                                      currentLabel,
+                                      style: mono(
+                                        10.5,
+                                        color: scheme.primary,
+                                        weight: 600,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ],
                                 ],
-                              ],
-                            ),
-                          ),
-                          if (onTestGroup != null && group.members.isNotEmpty)
-                            IconButton(
-                              tooltip: testing ? '测速中…' : '测本组',
-                              visualDensity: VisualDensity.compact,
-                              onPressed: testing ? null : onTestGroup,
-                              icon: const Icon(Icons.speed, size: 20),
-                            ),
-                          if (!isAuto)
-                            IconButton(
-                              tooltip: group.computedMembers
-                                  ? '成员由 filter 决定'
-                                  : '添加成员',
-                              onPressed: group.computedMembers
-                                  ? null
-                                  : onAddMember,
-                              icon: const Icon(
-                                Icons.add_circle_outline,
-                                size: 20,
                               ),
                             ),
-                          if (!isAuto && desktop)
-                            PopupMenuButton<String>(
-                              tooltip: '策略组操作',
-                              onSelected: (value) =>
-                                  value == 'edit' ? onEdit() : onDelete(),
-                              itemBuilder: (_) => const [
-                                PopupMenuItem(
-                                  value: 'edit',
-                                  child: Text('编辑组'),
+                            if (onTestGroup != null && group.members.isNotEmpty)
+                              IconButton(
+                                tooltip: testing ? '测速中…' : '测本组',
+                                visualDensity: VisualDensity.compact,
+                                onPressed: testing ? null : onTestGroup,
+                                icon: const Icon(Icons.speed, size: 20),
+                              ),
+                            if (!isAuto)
+                              IconButton(
+                                tooltip: group.computedMembers
+                                    ? '成员由 filter 决定'
+                                    : '添加成员',
+                                onPressed: group.computedMembers
+                                    ? null
+                                    : onAddMember,
+                                icon: const Icon(
+                                  Icons.add_circle_outline,
+                                  size: 20,
                                 ),
-                                PopupMenuItem(
-                                  value: 'delete',
-                                  child: Text('删除组'),
-                                ),
-                              ],
-                              icon: const Icon(Icons.more_horiz, size: 19),
-                            )
-                          else if (!isAuto)
-                            IconButton(
-                              tooltip: '组设置',
-                              onPressed: onEdit,
-                              icon: const Icon(Icons.more_vert, size: 20),
-                            ),
-                        ],
-                      ),
+                              ),
+                            if (!isAuto && desktop)
+                              PopupMenuButton<String>(
+                                tooltip: '策略组操作',
+                                onSelected: (value) =>
+                                    value == 'edit' ? onEdit() : onDelete(),
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                    value: 'edit',
+                                    child: Text('编辑组'),
+                                  ),
+                                  PopupMenuItem(
+                                    value: 'delete',
+                                    child: Text('删除组'),
+                                  ),
+                                ],
+                                icon: const Icon(Icons.more_horiz, size: 19),
+                              )
+                            else if (!isAuto)
+                              IconButton(
+                                tooltip: '组设置',
+                                onPressed: onEdit,
+                                icon: const Icon(Icons.more_vert, size: 20),
+                              ),
+                          ],
+                        );
+                        if (isAuto) return headerRow;
+                        return SlidableRow(
+                          open: swipeOpen,
+                          onOpenChanged: onSwipeOpenChanged,
+                          actionLabel: '删除',
+                          // 标题行在 AppCard 内：红块按卡片圆角裁，不越过行矩形。
+                          borderRadius: BorderRadius.all(Radiuses.card),
+                          onAction: onDelete,
+                          child: headerRow,
+                        );
+                      },
                     ),
                     if (group.members.isEmpty)
                       Padding(
@@ -1571,6 +1746,8 @@ class _GroupCard extends StatelessWidget {
                                           onRemove: isAuto
                                               ? null
                                               : () => onRemove(name),
+                                          draggable:
+                                              !isAuto && !group.computedMembers,
                                           selected: selectedName == node.name,
                                           delayText: delays.containsKey(name)
                                               ? formatDelay(
@@ -1789,6 +1966,7 @@ class _NewGroupDialogState extends State<_NewGroupDialog> {
   String _type = 'select';
   bool _withDirect = true;
   bool _withReject = false;
+  bool _directEdited = false;
 
   @override
   void dispose() {
@@ -1799,6 +1977,7 @@ class _NewGroupDialogState extends State<_NewGroupDialog> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final showBuiltins = _type != 'relay';
     return EditDialog(
       title: '新建策略组',
       confirmLabel: '创建',
@@ -1815,27 +1994,46 @@ class _NewGroupDialogState extends State<_NewGroupDialog> {
               for (final t in kGroupTypes)
                 DropdownOption(t, _ProxyBoardState._groupTypeLabel(t)),
             ],
-            onChanged: (v) => setState(() => _type = v),
+            onChanged: (v) => setState(() {
+              _type = v;
+              if (v == 'relay') {
+                _withDirect = false;
+                _withReject = false;
+              } else if (!_directEdited) {
+                _withDirect = v == 'select';
+              }
+            }),
           ),
-          const SizedBox(height: 4),
-          SelectableTile(
-            selected: _withDirect,
-            onTap: () => setState(() => _withDirect = !_withDirect),
-            leading: Icon(
-              Icons.arrow_outward,
-              size: 16,
-              color: scheme.tertiary,
+          if (showBuiltins) ...[
+            const SizedBox(height: 4),
+            SelectableTile(
+              selected: _withDirect,
+              onTap: () => setState(() {
+                _directEdited = true;
+                _withDirect = !_withDirect;
+              }),
+              leading: Icon(
+                Icons.arrow_outward,
+                size: 16,
+                color: scheme.tertiary,
+              ),
+              title: const Text('添加 DIRECT'),
+              subtitle: Text('直连：不经过代理，作为兜底出口', style: hintStyle(context)),
             ),
-            title: const Text('添加 DIRECT'),
-            subtitle: Text('直连：不经过代理，作为兜底出口', style: hintStyle(context)),
-          ),
-          SelectableTile(
-            selected: _withReject,
-            onTap: () => setState(() => _withReject = !_withReject),
-            leading: Icon(Icons.block, size: 16, color: scheme.error),
-            title: const Text('添加 REJECT'),
-            subtitle: Text('拒绝：命中即断开，不发请求', style: hintStyle(context)),
-          ),
+            SelectableTile(
+              selected: _withReject,
+              onTap: () => setState(() => _withReject = !_withReject),
+              leading: Icon(Icons.block, size: 16, color: scheme.error),
+              title: const Text('添加 REJECT'),
+              subtitle: Text('拒绝：命中即断开，不发请求', style: hintStyle(context)),
+            ),
+          ] else ...[
+            const SizedBox(height: 8),
+            Text(
+              '链式代理只支持添加代理节点，创建后按顺序加入至少 2 个节点即可。',
+              style: hintStyle(context),
+            ),
+          ],
         ],
       ),
       onConfirm: () => Navigator.pop(
@@ -1843,8 +2041,8 @@ class _NewGroupDialogState extends State<_NewGroupDialog> {
         _NewGroupSpec(
           name: _ctrl.text.trim(),
           type: _type,
-          withDirect: _withDirect,
-          withReject: _withReject,
+          withDirect: showBuiltins && _withDirect,
+          withReject: showBuiltins && _withReject,
         ),
       ),
       onCancel: () => Navigator.pop(context),
@@ -1859,6 +2057,7 @@ class _GroupEditResult {
     required this.type,
     required this.url,
     required this.interval,
+    required this.tolerance,
     required this.hidden,
   });
 
@@ -1866,6 +2065,7 @@ class _GroupEditResult {
   final String type;
   final String url;
   final String interval;
+  final String tolerance;
   final bool hidden;
 }
 
@@ -1883,6 +2083,7 @@ class _EditGroupDialogState extends State<_EditGroupDialog> {
   late final TextEditingController _nameCtrl;
   late final TextEditingController _urlCtrl;
   late final TextEditingController _intervalCtrl;
+  late final TextEditingController _toleranceCtrl;
   late String _type;
 
   @override
@@ -1894,6 +2095,9 @@ class _EditGroupDialogState extends State<_EditGroupDialog> {
     _intervalCtrl = TextEditingController(
       text: '${group.raw['interval'] ?? ''}',
     );
+    _toleranceCtrl = TextEditingController(
+      text: '${group.raw['tolerance'] ?? ''}',
+    );
     _type = group.type;
   }
 
@@ -1902,11 +2106,27 @@ class _EditGroupDialogState extends State<_EditGroupDialog> {
     _nameCtrl.dispose();
     _urlCtrl.dispose();
     _intervalCtrl.dispose();
+    _toleranceCtrl.dispose();
     super.dispose();
   }
 
   bool get _timed =>
       _type == 'url-test' || _type == 'fallback' || _type == 'load-balance';
+
+  void _onTypeChanged(String v) {
+    setState(() {
+      _type = v;
+      if (v == 'url-test' || v == 'fallback' || v == 'load-balance') {
+        if (_urlCtrl.text.trim().isEmpty) _urlCtrl.text = kAutoGroupTestUrl;
+        if (_intervalCtrl.text.trim().isEmpty) {
+          _intervalCtrl.text = '$kAutoGroupInterval';
+        }
+      }
+      if (v == 'url-test' && _toleranceCtrl.text.trim().isEmpty) {
+        _toleranceCtrl.text = '$kAutoGroupTolerance';
+      }
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1929,7 +2149,7 @@ class _EditGroupDialogState extends State<_EditGroupDialog> {
               for (final t in kGroupTypes)
                 DropdownOption(t, _ProxyBoardState._groupTypeLabel(t)),
             ],
-            onChanged: (v) => setState(() => _type = v),
+            onChanged: _onTypeChanged,
           ),
           if (_timed) ...[
             const SizedBox(height: 12),
@@ -1940,6 +2160,15 @@ class _EditGroupDialogState extends State<_EditGroupDialog> {
               keyboardType: TextInputType.number,
               label: '间隔（秒）',
             ),
+            if (_type == 'url-test') ...[
+              const SizedBox(height: 12),
+              AppTextField(
+                controller: _toleranceCtrl,
+                keyboardType: TextInputType.number,
+                label: '容差（毫秒）',
+                helper: '延迟差在此范围内沿用当前节点，默认 $kAutoGroupTolerance ms',
+              ),
+            ],
           ],
         ],
       ),
@@ -1950,6 +2179,7 @@ class _EditGroupDialogState extends State<_EditGroupDialog> {
           type: _type,
           url: _urlCtrl.text,
           interval: _intervalCtrl.text,
+          tolerance: _toleranceCtrl.text,
           hidden: widget.group.raw['hidden'] == true,
         ),
       ),

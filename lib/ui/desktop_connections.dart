@@ -1,9 +1,11 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../runtime/windows_connections.dart';
+import 'desktop_controls.dart';
+import 'desktop_traffic.dart' show desktopBytes;
 import 'dropdown.dart';
 import 'fields.dart';
-import 'motion.dart';
 import 'overview_page.dart' show rateParts;
 import 'theme.dart';
 import 'widgets.dart';
@@ -11,6 +13,8 @@ import 'widgets/app_ink.dart';
 import 'widgets/edit_dialog.dart';
 
 enum _ConnectionOrder { time, download, upload }
+
+enum _ConnectionAction { details, copy, filterProcess, disconnect }
 
 class DesktopConnections extends StatefulWidget {
   const DesktopConnections({
@@ -34,10 +38,13 @@ class DesktopConnections extends StatefulWidget {
 
 class _DesktopConnectionsState extends State<DesktopConnections> {
   final _search = TextEditingController();
+  final _scroll = ScrollController();
   bool _closed = false;
   String? _group;
   String? _process;
   String? _rule;
+  String? _selectedId;
+  bool _showDetails = false;
   var _order = _ConnectionOrder.time;
 
   WindowsConnectionMonitor get _monitor => widget.monitor;
@@ -63,6 +70,8 @@ class _DesktopConnectionsState extends State<DesktopConnections> {
       _rule = null;
       _process = widget.inspectProcess;
       _order = _ConnectionOrder.download;
+      _selectedId = null;
+      _showDetails = false;
     }
   }
 
@@ -70,6 +79,7 @@ class _DesktopConnectionsState extends State<DesktopConnections> {
   void dispose() {
     _monitor.removeListener(_refresh);
     _search.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
@@ -82,7 +92,69 @@ class _DesktopConnectionsState extends State<DesktopConnections> {
     _group = null;
     _process = null;
     _rule = null;
+    _showDetails = false;
   });
+
+  void _select(WindowsConnection entry, {bool show = true}) => setState(() {
+    _selectedId = entry.id;
+    _showDetails = show;
+  });
+
+  void _closeDetails() => setState(() {
+    _selectedId = null;
+    _showDetails = false;
+  });
+
+  void _filterProcess(WindowsConnection entry) => setState(() {
+    _process = entry.processKey;
+    _showDetails = false;
+  });
+
+  Future<void> _copyDestination(WindowsConnection entry) async {
+    await Clipboard.setData(ClipboardData(text: entry.destination));
+    if (mounted) showToast(context, '已复制目标地址');
+  }
+
+  Future<void> _connectionMenu(WindowsConnection entry, Offset point) async {
+    _select(entry, show: false);
+    final choice = await showDesktopContextMenu<_ConnectionAction>(
+      context,
+      point,
+      [
+        const PopupMenuItem(
+          value: _ConnectionAction.details,
+          child: Text('查看详情'),
+        ),
+        const PopupMenuItem(
+          value: _ConnectionAction.copy,
+          child: Text('复制目标地址'),
+        ),
+        const PopupMenuItem(
+          value: _ConnectionAction.filterProcess,
+          child: Text('按此进程筛选'),
+        ),
+        if (!_closed) ...[
+          const PopupMenuDivider(),
+          PopupMenuItem(
+            value: _ConnectionAction.disconnect,
+            enabled: !_monitor.closing,
+            child: const Text('断开连接'),
+          ),
+        ],
+      ],
+    );
+    if (!mounted || choice == null) return;
+    switch (choice) {
+      case _ConnectionAction.details:
+        _select(entry);
+      case _ConnectionAction.copy:
+        await _copyDestination(entry);
+      case _ConnectionAction.filterProcess:
+        _filterProcess(entry);
+      case _ConnectionAction.disconnect:
+        await _disconnect(id: entry.id);
+    }
+  }
 
   int _sortScore(WindowsConnection entry) => switch (_order) {
     _ConnectionOrder.time => entry.startedAt?.microsecondsSinceEpoch ?? 0,
@@ -151,46 +223,101 @@ class _DesktopConnectionsState extends State<DesktopConnections> {
     }
   }
 
-  Future<void> _details(WindowsConnection entry) => showAppDialog<void>(
-    context,
-    width: dialogWidthOf(context),
-    builder: (context) => EditDialog(
-      title: '连接详情',
-      subtitle: entry.destination,
-      showCancel: false,
-      confirmLabel: '关闭',
-      onConfirm: () => Navigator.pop(context),
-      content: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _detail(context, '来源', entry.source),
-          _detail(context, '协议', entry.transport),
-          _detail(
-            context,
-            '进程',
-            entry.processPath.isEmpty ? entry.process : entry.processPath,
+  Widget _inspector(
+    WindowsConnection? entry, {
+    required bool split,
+  }) => DesktopPanel(
+    child: entry == null
+        ? const Center(
+            child: EmptyHint(
+              compact: true,
+              icon: Icons.travel_explore_outlined,
+              title: '选择一条连接',
+              message: '查看进程、流量和匹配规则',
+            ),
+          )
+        : ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Row(
+                children: [
+                  Expanded(child: Text('连接详情', style: hintStyle(context))),
+                  IconButton(
+                    tooltip: split ? '关闭连接详情' : '返回连接列表',
+                    onPressed: _closeDetails,
+                    icon: Icon(
+                      split ? Icons.close : Icons.arrow_back,
+                      size: 17,
+                    ),
+                  ),
+                ],
+              ),
+              SelectableText(
+                entry.destination,
+                style: monoStyle(context, size: 14),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: () => _copyDestination(entry),
+                    icon: const Icon(Icons.content_copy, size: 15),
+                    label: const Text('复制地址'),
+                  ),
+                  TextButton(
+                    onPressed: () => _filterProcess(entry),
+                    child: const Text('筛选进程'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              const Hairline(),
+              const SizedBox(height: 13),
+              _detail('源地址', entry.source),
+              _detail('协议', entry.transport),
+              _detail(
+                '进程',
+                entry.processPath.isEmpty ? entry.process : entry.processPath,
+              ),
+              _detail('匹配规则', entry.rule),
+              _detail('链路', entry.chains.join(' → ')),
+              _detail('已下载', desktopBytes(entry.downloaded)),
+              _detail('已上传', desktopBytes(entry.uploaded)),
+              _detail(
+                '建立时间',
+                entry.startedAt?.toLocal().toString().split('.').first ?? '',
+              ),
+              if (!_closed)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: _monitor.closing
+                        ? null
+                        : () => _disconnect(id: entry.id),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Theme.of(context).colorScheme.error,
+                    ),
+                    icon: const Icon(Icons.link_off, size: 17),
+                    label: const Text('断开连接'),
+                  ),
+                ),
+            ],
           ),
-          _detail(context, '匹配规则', entry.rule),
-          _detail(context, '链路', entry.chains.join(' → ')),
-          _detail(context, '已下载', _bytes(entry.downloaded)),
-          _detail(context, '已上传', _bytes(entry.uploaded)),
-          _detail(
-            context,
-            '建立时间',
-            entry.startedAt?.toLocal().toString().split('.').first ?? '',
-          ),
-        ],
-      ),
-    ),
   );
 
-  Widget _detail(BuildContext context, String label, String value) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: Insets.xs),
-    child: Row(
+  Widget _detail(String label, String value) => Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SizedBox(width: 82, child: Text(label, style: hintStyle(context))),
-        Expanded(child: SelectableText(value.isEmpty ? '—' : value)),
+        Text(label, style: hintStyle(context)),
+        const SizedBox(height: 3),
+        SelectableText(
+          value.isEmpty ? '—' : value,
+          style: const TextStyle(fontSize: 12),
+        ),
       ],
     ),
   );
@@ -232,8 +359,6 @@ class _DesktopConnectionsState extends State<DesktopConnections> {
         return byScore != 0 ? byScore : a.id.compareTo(b.id);
       });
     }
-    final colors = Theme.of(context).colorScheme;
-    final motion = Motion.of(context);
     final emptyTitle = filtered
         ? '没有匹配的连接'
         : _closed
@@ -241,231 +366,280 @@ class _DesktopConnectionsState extends State<DesktopConnections> {
         : _monitor.running
         ? '暂无活动连接'
         : '内核未运行';
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(Insets.xl, 11, Insets.xl, Insets.xl),
+    final selected = entries
+        .where((entry) => entry.id == _selectedId)
+        .firstOrNull;
+    final colors = Theme.of(context).colorScheme;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): _closeDetails,
+      },
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(26, 23, 26, 22),
+        child: LayoutBuilder(
+          builder: (context, bounds) {
+            final split = bounds.maxWidth >= 930;
+            final compactDetails = !split && _showDetails && selected != null;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                DesktopPageTitle(
+                  '连接监视',
+                  actions: [
+                    _total(
+                      '下载',
+                      Icons.south,
+                      history.downloaded,
+                      context.semantic.ok,
+                    ),
+                    const SizedBox(width: 16),
+                    _total('上传', Icons.north, history.uploaded, colors.primary),
+                  ],
+                ),
+                const SizedBox(height: 18),
+                DesktopPanel(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  child: Column(
+                    children: [
+                      Row(
+                        children: [
+                          SegmentedButton<bool>(
+                            showSelectedIcon: false,
+                            segments: [
+                              ButtonSegment(
+                                value: false,
+                                label: Text('活动 ${history.open.length}'),
+                              ),
+                              ButtonSegment(
+                                value: true,
+                                label: Text('已关闭 ${history.closed.length}'),
+                              ),
+                            ],
+                            selected: {_closed},
+                            onSelectionChanged: (selection) => setState(() {
+                              _closed = selection.single;
+                              _selectedId = null;
+                              _showDetails = false;
+                            }),
+                          ),
+                          const Spacer(),
+                          if (_closed)
+                            TextButton.icon(
+                              onPressed: all.isEmpty
+                                  ? null
+                                  : _monitor.clearClosed,
+                              icon: const Icon(
+                                Icons.delete_sweep_outlined,
+                                size: 16,
+                              ),
+                              label: const Text('清空记录'),
+                            )
+                          else
+                            TextButton.icon(
+                              onPressed: all.isEmpty || _monitor.closing
+                                  ? null
+                                  : _disconnect,
+                              style: TextButton.styleFrom(
+                                foregroundColor: colors.error,
+                              ),
+                              icon: const Icon(Icons.link_off, size: 16),
+                              label: const Text('断开全部'),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      _filters(
+                        inline: bounds.maxWidth >= 820,
+                        filtered: filtered,
+                        groups: groups,
+                        processes: processes,
+                        rules: rules,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: compactDetails
+                      ? _inspector(selected, split: false)
+                      : Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Expanded(
+                              child: _table(
+                                entries,
+                                selected,
+                                emptyTitle,
+                                filtered,
+                              ),
+                            ),
+                            if (split) ...[
+                              const SizedBox(width: 14),
+                              SizedBox(
+                                width: 264,
+                                child: _inspector(selected, split: true),
+                              ),
+                            ],
+                          ],
+                        ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _filters({
+    required bool inline,
+    required bool filtered,
+    required Map<String, String> groups,
+    required Map<String, String> processes,
+    required Map<String, String> rules,
+  }) {
+    final search = AppTextField(
+      controller: _search,
+      focusNode: widget.searchFocus,
+      hint: '搜索主机、进程或链路',
+      prefixIcon: const Icon(Icons.search, size: 17),
+      onChanged: (_) => setState(() => _showDetails = false),
+      suffixIcon: filtered
+          ? IconButton(
+              tooltip: '清除筛选',
+              icon: const Icon(Icons.filter_alt_off_outlined, size: 17),
+              onPressed: _resetFilters,
+            )
+          : null,
+    );
+    final selects = Row(
+      spacing: 8,
+      children: [
+        _filter(
+          label: '策略组',
+          icon: Icons.account_tree_outlined,
+          items: groups,
+          value: _group,
+          onChanged: (value) => setState(() => _group = value),
+        ),
+        _filter(
+          label: '进程',
+          icon: Icons.apps,
+          items: processes,
+          value: _process,
+          onChanged: (value) => setState(() => _process = value),
+        ),
+        _filter(
+          label: '匹配规则',
+          icon: Icons.rule,
+          items: rules,
+          value: _rule,
+          onChanged: (value) => setState(() => _rule = value),
+        ),
+      ],
+    );
+    return inline
+        ? Row(
+            spacing: 8,
+            children: [
+              Expanded(flex: 5, child: search),
+              Expanded(flex: 7, child: selects),
+            ],
+          )
+        : Column(
+            spacing: 8,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [search, selects],
+          );
+  }
+
+  Widget _table(
+    List<WindowsConnection> entries,
+    WindowsConnection? selected,
+    String emptyTitle,
+    bool filtered,
+  ) {
+    final colors = Theme.of(context).colorScheme;
+    return DesktopPanel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              Expanded(child: Text('连接', style: display(27, weight: 670))),
-              _total(
-                '下载',
-                Icons.south,
-                history.downloaded,
-                context.semantic.ok,
+          ColoredBox(
+            color: colors.surfaceContainerLow,
+            child: SizedBox(
+              height: 34,
+              child: DefaultTextStyle(
+                style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+                child: _ConnectionColumns(
+                  destination: const Text('目标地址'),
+                  process: const Text('进程'),
+                  route: const Text('链路 / 规则'),
+                  download: _sortHeader('下载', _ConnectionOrder.download),
+                  upload: _sortHeader('上传', _ConnectionOrder.upload),
+                ),
               ),
-              const SizedBox(width: Insets.xl),
-              _total('上传', Icons.north, history.uploaded, colors.primary),
-            ],
+            ),
           ),
-          const SizedBox(height: Insets.lg),
+          const Hairline(),
           Expanded(
-            child: AppCard(
-              padding: EdgeInsets.zero,
-              child: Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.all(Insets.lg),
-                    child: Column(
-                      children: [
-                        Row(
-                          children: [
-                            SegmentedButton<bool>(
-                              showSelectedIcon: false,
-                              segments: [
-                                ButtonSegment(
-                                  value: false,
-                                  label: Text('活动 ${history.open.length}'),
-                                ),
-                                ButtonSegment(
-                                  value: true,
-                                  label: Text('已关闭 ${history.closed.length}'),
-                                ),
-                              ],
-                              selected: {_closed},
-                              onSelectionChanged: (selection) =>
-                                  setState(() => _closed = selection.single),
-                            ),
-                            const Spacer(),
-                            if (_closed)
-                              TextButton.icon(
-                                onPressed: all.isEmpty
-                                    ? null
-                                    : _monitor.clearClosed,
-                                icon: const Icon(
-                                  Icons.delete_sweep_outlined,
-                                  size: 17,
-                                ),
-                                label: const Text('清空记录'),
-                              )
-                            else
-                              TextButton.icon(
-                                onPressed: all.isEmpty || _monitor.closing
-                                    ? null
-                                    : _disconnect,
-                                style: TextButton.styleFrom(
-                                  foregroundColor: colors.error,
-                                ),
-                                icon: const Icon(Icons.link_off, size: 17),
-                                label: const Text('断开全部'),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: Insets.md),
-                        AppTextField(
-                          controller: _search,
-                          focusNode: widget.searchFocus,
-                          hint: '搜索主机、进程或链路',
-                          prefixIcon: const Icon(Icons.search, size: 18),
-                          onChanged: (_) => setState(() {}),
-                          suffixIcon: filtered
-                              ? IconButton(
-                                  tooltip: '清除筛选',
-                                  icon: const Icon(
-                                    Icons.filter_alt_off_outlined,
-                                    size: 18,
-                                  ),
-                                  onPressed: _resetFilters,
-                                )
-                              : null,
-                        ),
-                        const SizedBox(height: Insets.md),
-                        Row(
-                          children: [
-                            _filter(
-                              label: '策略组',
-                              icon: Icons.account_tree_outlined,
-                              items: groups,
-                              value: _group,
-                              onChanged: (value) =>
-                                  setState(() => _group = value),
-                            ),
-                            const SizedBox(width: Insets.md),
-                            _filter(
-                              label: '进程',
-                              icon: Icons.apps,
-                              items: processes,
-                              value: _process,
-                              onChanged: (value) =>
-                                  setState(() => _process = value),
-                            ),
-                            const SizedBox(width: Insets.md),
-                            _filter(
-                              label: '匹配规则',
-                              icon: Icons.rule,
-                              items: rules,
-                              value: _rule,
-                              onChanged: (value) =>
-                                  setState(() => _rule = value),
-                            ),
-                          ],
-                        ),
-                        MotionSize(
-                          child: _monitor.stale && !_closed
-                              ? Padding(
-                                  padding: const EdgeInsets.only(
-                                    top: Insets.sm,
-                                  ),
-                                  child: Align(
-                                    alignment: Alignment.centerLeft,
-                                    child: Text(
-                                      '连接数据暂未更新',
-                                      style: hintStyle(context),
-                                    ),
-                                  ),
-                                )
-                              : const SizedBox.shrink(),
-                        ),
-                      ],
-                    ),
-                  ),
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: colors.surfaceContainerHigh,
-                      border: Border.symmetric(
-                        horizontal: BorderSide(color: colors.outlineVariant),
-                      ),
-                    ),
-                    child: SizedBox(
-                      height: 36,
-                      child: DefaultTextStyle(
-                        style: display(11, color: colors.onSurfaceVariant),
-                        child: _ConnectionColumns(
-                          destination: const Text('主机'),
-                          process: const Text('进程'),
-                          route: const Text('链路 / 规则'),
-                          download: _sortHeader(
-                            '下载',
-                            _ConnectionOrder.download,
-                          ),
-                          upload: _sortHeader('上传', _ConnectionOrder.upload),
-                        ),
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    child: AnimatedSwitcher(
-                      duration: motion.reduceMotion
-                          ? Duration.zero
-                          : motion.expand,
-                      switchInCurve: motion.enter,
-                      switchOutCurve: motion.exit,
-                      layoutBuilder: (current, previous) => Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          for (final child in previous)
-                            IgnorePointer(
-                              child: ExcludeSemantics(child: child),
-                            ),
-                          ?current,
-                        ],
-                      ),
-                      child: entries.isEmpty
-                          ? Center(
-                              key: ValueKey(emptyTitle),
-                              child: EmptyHint(
-                                compact: true,
-                                icon: Icons.link,
-                                title: emptyTitle,
-                                action: filtered
-                                    ? TextButton(
-                                        onPressed: _resetFilters,
-                                        child: const Text('清除筛选'),
-                                      )
-                                    : !_closed && !_monitor.running
-                                    ? TextButton(
-                                        onPressed: widget.onOpenOverview,
-                                        child: const Text('返回概览'),
-                                      )
-                                    : null,
-                              ),
+            child: entries.isEmpty
+                ? Center(
+                    child: EmptyHint(
+                      compact: true,
+                      icon: Icons.link,
+                      title: emptyTitle,
+                      action: filtered
+                          ? TextButton(
+                              onPressed: _resetFilters,
+                              child: const Text('清除筛选'),
                             )
-                          : ListView.builder(
-                              key: PageStorageKey(
-                                _closed
-                                    ? 'closed-connections'
-                                    : 'active-connections',
-                              ),
-                              itemCount: entries.length,
-                              itemExtent: 59,
-                              itemBuilder: (context, index) {
-                                final entry = entries[index];
-                                return _ConnectionRow(
-                                  key: ValueKey(entry.id),
-                                  entry: entry,
-                                  live: !_closed,
-                                  onDetails: () => _details(entry),
-                                  onClose: _closed || _monitor.closing
-                                      ? null
-                                      : () => _disconnect(id: entry.id),
-                                );
-                              },
-                            ),
+                          : !_closed && !_monitor.running
+                          ? TextButton(
+                              onPressed: widget.onOpenOverview,
+                              child: const Text('返回概览'),
+                            )
+                          : null,
+                    ),
+                  )
+                : Scrollbar(
+                    controller: _scroll,
+                    child: ListView.builder(
+                      controller: _scroll,
+                      key: PageStorageKey(
+                        _closed ? 'closed-connections' : 'active-connections',
+                      ),
+                      itemCount: entries.length,
+                      itemExtent: 50,
+                      itemBuilder: (context, index) {
+                        final entry = entries[index];
+                        return DesktopTableRow(
+                          key: ValueKey(entry.id),
+                          selected: entry.id == selected?.id,
+                          onTap: () => _select(entry),
+                          onMenu: (point) => _connectionMenu(entry, point),
+                          child: _ConnectionRow(
+                            entry: entry,
+                            live: !_closed,
+                            onClose: _closed || _monitor.closing
+                                ? null
+                                : () => _disconnect(id: entry.id),
+                          ),
+                        );
+                      },
                     ),
                   ),
-                ],
-              ),
+          ),
+          const Hairline(),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+            child: Text(
+              _monitor.stale && !_closed
+                  ? '${entries.length} 条连接  ·  采样暂未更新'
+                  : '${entries.length} 条连接',
+              style: hintStyle(context),
             ),
           ),
         ],
@@ -491,6 +665,7 @@ class _DesktopConnectionsState extends State<DesktopConnections> {
         label: label,
         icon: icon,
         expand: true,
+        compact: true,
         options: [
           DropdownOption(null, '全部$label'),
           for (final item in sorted) DropdownOption(item.key, item.value),
@@ -506,7 +681,7 @@ class _DesktopConnectionsState extends State<DesktopConnections> {
       const SizedBox(width: Insets.xs),
       Text(label, style: hintStyle(context)),
       const SizedBox(width: Insets.sm),
-      Text(_bytes(bytes), style: mono(13, weight: 600)),
+      Text(desktopBytes(bytes), style: mono(12, weight: 600)),
     ],
   );
 }
@@ -529,91 +704,69 @@ class _ConnectionColumns extends StatelessWidget {
   final Widget? action;
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(left: Insets.lg, right: Insets.sm),
-    child: Row(
-      children: [
-        Expanded(flex: 26, child: destination),
-        const SizedBox(width: Insets.md),
-        Expanded(flex: 14, child: process),
-        const SizedBox(width: Insets.md),
-        Expanded(flex: 24, child: route),
-        const SizedBox(width: Insets.md),
-        Expanded(flex: 10, child: download),
-        const SizedBox(width: Insets.sm),
-        Expanded(flex: 10, child: upload),
-        SizedBox(width: 36, child: action),
-      ],
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, bounds) => Padding(
+      padding: const EdgeInsets.only(left: 14, right: 6),
+      child: Row(
+        spacing: 8,
+        children: [
+          Expanded(flex: 4, child: destination),
+          Expanded(flex: 2, child: process),
+          if (bounds.maxWidth >= 520) Expanded(flex: 3, child: route),
+          SizedBox(width: 72, child: download),
+          SizedBox(width: 72, child: upload),
+          SizedBox(width: 32, child: action),
+        ],
+      ),
     ),
   );
 }
 
 class _ConnectionRow extends StatelessWidget {
-  const _ConnectionRow({
-    super.key,
-    required this.entry,
-    required this.live,
-    required this.onDetails,
-    this.onClose,
-  });
+  const _ConnectionRow({required this.entry, required this.live, this.onClose});
 
   final WindowsConnection entry;
   final bool live;
-  final VoidCallback onDetails;
   final VoidCallback? onClose;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    return AppInkWell(
-      onTap: onDetails,
-      hoverColor: colors.primary.withValues(alpha: 0.07),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          border: Border(bottom: BorderSide(color: colors.outlineVariant)),
-        ),
-        child: _ConnectionColumns(
-          destination: _lines(
-            _line(entry.destination, monoStyle(context, size: 12)),
-            _line('${entry.transport} · ${entry.source}', hintStyle(context)),
-          ),
-          process: _line(
-            entry.process.isEmpty ? '未识别' : entry.process,
-            monoStyle(context, size: 11.5),
-          ),
-          route: _lines(
-            _line(entry.chains.join(' → '), display(12, color: colors.primary)),
-            _line(entry.rule, hintStyle(context)),
-          ),
-          download: _traffic(
-            context,
-            entry.downloaded,
-            entry.downRate,
-            context.semantic.ok,
-          ),
-          upload: _traffic(
-            context,
-            entry.uploaded,
-            entry.upRate,
-            colors.primary,
-          ),
-          action: live
-              ? IconButton(
-                  tooltip: '断开连接',
-                  onPressed: onClose,
-                  padding: EdgeInsets.zero,
-                  icon: const Icon(Icons.link_off, size: 17),
-                )
-              : null,
-        ),
+    return _ConnectionColumns(
+      destination: _lines(
+        _line(entry.destination, monoStyle(context, size: 12)),
+        _line('${entry.transport} · ${entry.source}', hintStyle(context)),
       ),
+      process: _line(
+        entry.process.isEmpty ? '未识别' : entry.process,
+        monoStyle(context, size: 11.5),
+      ),
+      route: _lines(
+        _line(entry.chains.join(' → '), display(12, color: colors.primary)),
+        _line(entry.rule, hintStyle(context)),
+      ),
+      download: _traffic(
+        context,
+        entry.downloaded,
+        entry.downRate,
+        context.semantic.ok,
+      ),
+      upload: _traffic(context, entry.uploaded, entry.upRate, colors.primary),
+      action: live
+          ? IconButton(
+              tooltip: '断开连接',
+              onPressed: onClose,
+              padding: EdgeInsets.zero,
+              icon: const Icon(Icons.link_off, size: 17),
+            )
+          : null,
     );
   }
 
   Widget _traffic(BuildContext context, int bytes, int? rate, Color color) {
     final parts = rate == null ? null : rateParts(rate);
     return _lines(
-      _line(_bytes(bytes), monoStyle(context, size: 11.5)),
+      _line(desktopBytes(bytes), monoStyle(context, size: 11.5)),
       live
           ? _line(
               parts == null ? '—' : '${parts.value} ${parts.unit}',
@@ -635,12 +788,4 @@ class _ConnectionRow extends StatelessWidget {
     maxLines: 1,
     overflow: TextOverflow.ellipsis,
   );
-}
-
-String _bytes(int bytes) {
-  if (bytes >= 1024 * 1024 * 1024) {
-    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
-  }
-  final parts = rateParts(bytes);
-  return '${parts.value} ${parts.unit.replaceFirst('/s', '')}';
 }

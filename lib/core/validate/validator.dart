@@ -138,12 +138,12 @@ class ConfigValidator {
       final v = p.root[key];
       if (v == null) continue;
       final n = v is int ? v : int.tryParse('$v');
-      if (n == null || n < 1 || n > 65535) {
+      if (n == null || n < 0 || n > 65535) {
         issues.add(
           Issue(
             severity: IssueSeverity.error,
             code: 'bad-port',
-            message: '$key 必须是 1-65535 的端口，当前是 $v',
+            message: '$key 必须是 0-65535 的端口，当前是 $v',
             path: [key],
           ),
         );
@@ -154,8 +154,9 @@ class ConfigValidator {
   static void _checkProxyNames(Profile p, List<Issue> issues) {
     final seen = <String, int>{};
     for (var i = 0; i < p.proxies.length; i++) {
+      final rawName = p.proxies[i].raw['name'];
       final name = p.proxies[i].name;
-      if (name.trim().isEmpty) {
+      if (rawName == null || '$rawName'.trim().isEmpty) {
         issues.add(
           Issue(
             severity: IssueSeverity.error,
@@ -225,7 +226,11 @@ class ConfigValidator {
             ),
           );
         }
-        if (node.port == null) {
+        final hasPorts =
+            (type == 'hysteria2' || type == 'hy2') &&
+            '${raw['ports'] ?? ''}'.trim().isNotEmpty;
+        final port = node.port;
+        if (!hasPorts && (port == null || port < 1 || port > 65535)) {
           issues.add(
             Issue(
               severity: IssueSeverity.error,
@@ -237,7 +242,8 @@ class ConfigValidator {
           );
         }
       }
-      if ((type == 'vless' || type == 'vmess') && raw['uuid'] == null) {
+      if ((type == 'vless' || type == 'vmess') &&
+          '${raw['uuid'] ?? ''}'.trim().isEmpty) {
         issues.add(
           Issue(
             severity: IssueSeverity.error,
@@ -248,7 +254,7 @@ class ConfigValidator {
           ),
         );
       }
-      if (type == 'trojan' && raw['password'] == null) {
+      if (type == 'trojan' && '${raw['password'] ?? ''}'.trim().isEmpty) {
         issues.add(
           Issue(
             severity: IssueSeverity.error,
@@ -259,10 +265,10 @@ class ConfigValidator {
           ),
         );
       }
-      if ((type == 'hysteria2' || type == 'hy2' || type == 'tuic') &&
-          raw['password'] == null &&
-          raw['token'] == null &&
-          raw['uuid'] == null) {
+      if (type == 'tuic' &&
+          '${raw['password'] ?? ''}'.trim().isEmpty &&
+          '${raw['token'] ?? ''}'.trim().isEmpty &&
+          '${raw['uuid'] ?? ''}'.trim().isEmpty) {
         issues.add(
           Issue(
             severity: IssueSeverity.error,
@@ -304,11 +310,12 @@ class ConfigValidator {
 
   static void _checkGroups(Profile p, List<Issue> issues) {
     final names = <String, int>{};
-    final providerNames = _providerNames(p);
+    final proxyProviderNames = _proxyProviderNames(p);
     for (var i = 0; i < p.groups.length; i++) {
       final g = p.groups[i];
       final path = ['proxy-groups', i];
-      if (g.name.trim().isEmpty) {
+      final rawName = g.raw['name'];
+      if (rawName == null || '$rawName'.trim().isEmpty) {
         issues.add(
           Issue(
             severity: IssueSeverity.error,
@@ -371,7 +378,6 @@ class ConfigValidator {
             Profile.builtinTargets.contains(m)) {
           continue;
         }
-        if (providerNames.contains(m)) continue;
         issues.add(
           Issue(
             // 字面成员不存在时 mihomo 会直接退出（proxy group ... not found），
@@ -388,7 +394,7 @@ class ConfigValidator {
         );
       }
       for (final u in g.useProviders) {
-        if (!providerNames.contains(u)) {
+        if (!proxyProviderNames.contains(u)) {
           issues.add(
             Issue(
               severity: IssueSeverity.warning,
@@ -400,7 +406,7 @@ class ConfigValidator {
           );
         }
       }
-      if (g.members.isEmpty && !g.computedMembers) {
+      if (g.members.isEmpty && !g.computedMembers && g.useProviders.isEmpty) {
         issues.add(
           Issue(
             severity: IssueSeverity.error,
@@ -411,7 +417,10 @@ class ConfigValidator {
           ),
         );
       }
-      if (g.type == 'relay' && g.members.length < 2) {
+      if (g.type == 'relay' &&
+          g.members.length < 2 &&
+          !g.computedMembers &&
+          g.useProviders.isEmpty) {
         issues.add(
           Issue(
             severity: IssueSeverity.error,
@@ -436,6 +445,46 @@ class ConfigValidator {
           ),
         );
       }
+    }
+    _checkGroupCycles(p, issues);
+  }
+
+  static void _checkGroupCycles(Profile p, List<Issue> issues) {
+    final byName = p.groupByName;
+    final state = <String, int>{}; // 1=visiting, 2=done
+    final reported = <String>{};
+
+    void dfs(GroupEntry group, List<String> stack) {
+      state[group.name] = 1;
+      stack.add(group.name);
+      for (final member in group.members) {
+        final next = byName[member];
+        if (next == null) continue;
+        final s = state[next.name] ?? 0;
+        if (s == 1) {
+          if (reported.add(next.name)) {
+            final start = stack.indexOf(next.name);
+            final cycle = [...stack.sublist(start), next.name].join(' → ');
+            issues.add(
+              Issue(
+                severity: IssueSeverity.error,
+                code: 'group-cycle',
+                message: '策略组存在循环引用：$cycle',
+                subject: next.name,
+                path: ['proxy-groups', next.index, 'proxies'],
+              ),
+            );
+          }
+        } else if (s == 0) {
+          dfs(next, stack);
+        }
+      }
+      stack.removeLast();
+      state[group.name] = 2;
+    }
+
+    for (final group in p.groups) {
+      if ((state[group.name] ?? 0) == 0) dfs(group, <String>[]);
     }
   }
 
@@ -484,7 +533,8 @@ class ConfigValidator {
       }
       // RULE-SET 的规则集名必须在 rule-providers 里定义；未定义时 mihomo
       // 报 `rule set [x] not found` 并退出。
-      if (r.type == 'RULE-SET' && !ruleProviderNames.contains(r.payload)) {
+      if (r.type.toUpperCase() == 'RULE-SET' &&
+          !ruleProviderNames.contains(r.payload)) {
         issues.add(
           Issue(
             severity: IssueSeverity.error,
@@ -567,13 +617,9 @@ class ConfigValidator {
     }
   }
 
-  static Set<String> _providerNames(Profile p) {
-    final out = <String>{};
-    for (final key in const ['proxy-providers', 'rule-providers']) {
-      final v = p.root[key];
-      if (v is Map) out.addAll(v.keys.map((e) => '$e'));
-    }
-    return out;
+  static Set<String> _proxyProviderNames(Profile p) {
+    final v = p.root['proxy-providers'];
+    return v is Map ? v.keys.map((e) => '$e').toSet() : <String>{};
   }
 
   /// 只取 rule-providers 的键：RULE-SET 的规则集只能来自这里。

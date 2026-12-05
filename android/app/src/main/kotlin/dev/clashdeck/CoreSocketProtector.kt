@@ -9,6 +9,7 @@ import android.system.Os
 import java.io.Closeable
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Applies the VPN owner's socket protection to descriptors from its core subprocess. */
@@ -16,6 +17,9 @@ internal class CoreSocketProtector(private val vpn: VpnService) : Closeable {
     val name = "clashdeck-protect-${UUID.randomUUID()}"
     private val server = LocalServerSocket(name)
     private val closed = AtomicBoolean(false)
+    private val workers = Executors.newFixedThreadPool(4) { runnable ->
+        Thread(runnable, "clashdeck-protect-worker").apply { isDaemon = true }
+    }
 
     init {
         Thread(::serve, "clashdeck-protect").apply {
@@ -29,10 +33,22 @@ internal class CoreSocketProtector(private val vpn: VpnService) : Closeable {
             val client = try {
                 server.accept()
             } catch (e: IOException) {
-                if (!closed.get()) MihomoCore.log("接收内核出站套接字失败：${e.message}")
+                if (closed.get()) return
+                MihomoCore.log("接收内核出站套接字失败（重试）：${e.message}")
+                runCatching { Thread.sleep(50) }
+                continue
+            }
+            if (closed.get()) {
+                runCatching { client.close() }
                 return
             }
-            runCatching { client.use(::handle) }
+            runCatching {
+                workers.execute {
+                    runCatching { client.use(::handle) }
+                }
+            }.onFailure {
+                runCatching { client.close() }
+            }
         }
     }
 
@@ -51,6 +67,9 @@ internal class CoreSocketProtector(private val vpn: VpnService) : Closeable {
     }
 
     override fun close() {
-        if (closed.compareAndSet(false, true)) runCatching { server.close() }
+        if (closed.compareAndSet(false, true)) {
+            runCatching { server.close() }
+            workers.shutdownNow()
+        }
     }
 }

@@ -1,6 +1,6 @@
 import 'dart:convert';
 import 'dart:io' show FileSystemException;
-import 'dart:math' show Random, min;
+import 'dart:math' show Random;
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/services.dart';
@@ -21,9 +21,9 @@ import '../runtime/windows_kernel.dart';
 import '../state/settings_state.dart';
 import 'desktop_commands.dart';
 import 'desktop_connections.dart';
-import 'desktop_hover.dart';
 import 'desktop_overview.dart';
 import 'desktop_profiles.dart';
+import 'desktop_tools.dart';
 import 'desktop_window.dart';
 import 'editor_page.dart';
 import 'home_page.dart';
@@ -31,8 +31,8 @@ import 'motion.dart';
 import 'startup_issues_dialog.dart';
 import 'theme.dart';
 import 'widgets.dart';
+import 'widgets/app_ink.dart';
 import 'widgets/delete_confirm.dart';
-import 'widgets/edit_dialog.dart';
 import 'widgets/runtime_status.dart';
 import 'widgets/text_input_dialog.dart';
 
@@ -46,13 +46,26 @@ class DesktopWorkspace extends StatefulWidget {
   State<DesktopWorkspace> createState() => _DesktopWorkspaceState();
 }
 
-enum _DesktopPage { overview, profiles, connections, edit }
+enum _DesktopPage {
+  overview(Icons.space_dashboard_outlined, '概览', LogicalKeyboardKey.digit1),
+  profiles(Icons.folder_outlined, '配置库', LogicalKeyboardKey.digit2),
+  connections(Icons.swap_vert_rounded, '连接', LogicalKeyboardKey.digit3),
+  tools(Icons.terminal_outlined, '诊断', LogicalKeyboardKey.digit4),
+  edit(Icons.edit_outlined, '编辑', null);
+
+  const _DesktopPage(this.icon, this.label, this.key);
+
+  final IconData icon;
+  final String label;
+  final LogicalKeyboardKey? key;
+}
 
 class _DesktopWorkspaceState extends State<DesktopWorkspace>
     with SingleTickerProviderStateMixin {
   final _search = TextEditingController();
   final _searchFocus = FocusNode();
   final _connectionSearchFocus = FocusNode();
+  final _logSearchFocus = FocusNode();
   var _editor = GlobalKey<EditorPageState>();
   late final AppLifecycleListener _lifecycle;
   late final RuntimeController _runtime;
@@ -75,16 +88,32 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
   String? _error;
   bool _loading = true;
   bool _busy = false;
+  bool _speedTesting = false;
+  bool _coreChanging = false;
   bool _admin = false;
   bool _commandsOpen = false;
 
-  String get _activeStatus => switch (_phase) {
-    RuntimePhase.running => _runtime.isTemporaryConfig ? '测速中' : '运行中',
-    RuntimePhase.starting => '启动中',
-    RuntimePhase.stopping => '停止中',
-    RuntimePhase.error => '启动失败',
-    RuntimePhase.idle => '当前选用',
-  };
+  bool get _runtimeLocked => _speedTesting || _coreChanging;
+
+  String get _activeStatus => _speedTesting
+      ? '测速中'
+      : switch (_phase) {
+          RuntimePhase.running => '运行中',
+          RuntimePhase.starting => '启动中',
+          RuntimePhase.stopping => '停止中',
+          RuntimePhase.error => '启动失败',
+          RuntimePhase.idle => '当前选用',
+        };
+
+  String get _kernelStatus => _speedTesting
+      ? '测速中'
+      : switch (_phase) {
+          RuntimePhase.idle => '内核待机',
+          RuntimePhase.starting => '内核启动中',
+          RuntimePhase.running => '内核运行中',
+          RuntimePhase.stopping => '内核停止中',
+          RuntimePhase.error => '内核异常',
+        };
 
   String? get _tunStack {
     final stack = _prefs?.windowsTunStack;
@@ -123,6 +152,7 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
     _lifecycle.dispose();
     _searchFocus.dispose();
     _connectionSearchFocus.dispose();
+    _logSearchFocus.dispose();
     _search.dispose();
     _connections.dispose();
     _runtime.removeListener(_onRuntimeChanged);
@@ -132,12 +162,21 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
   }
 
   void _onRuntimeChanged() {
-    if (mounted && _phase != _runtime.phase) {
-      setState(() => _phase = _runtime.phase);
+    final changing =
+        _runtime.isBusy || _runtime.restarting || _runtime.isTemporaryConfig;
+    if (mounted && (_phase != _runtime.phase || _coreChanging != changing)) {
+      setState(() {
+        _phase = _runtime.phase;
+        _coreChanging = changing;
+      });
     }
   }
 
   Future<AppExitResponse> _onExitRequested() async {
+    if (_speedTesting) {
+      _notify('结束测速后即可关闭窗口');
+      return AppExitResponse.cancel;
+    }
     if (_busy || !await _canLeave()) return AppExitResponse.cancel;
     try {
       await _runtime.shutdownWindows();
@@ -251,6 +290,10 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
         !mounted) {
       return;
     }
+    if (_speedTesting && profile.fileName == _activeSettings?.fileName) {
+      _notify('请在测速结束后编辑运行配置');
+      return;
+    }
     setState(() {
       _selectFile(profile.fileName);
       _showPage(_DesktopPage.edit);
@@ -289,6 +332,14 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
       _connectionSearchFocus.requestFocus();
       return;
     }
+    if (_page == _DesktopPage.tools) {
+      _logSearchFocus.requestFocus();
+      return;
+    }
+    if (_page == _DesktopPage.edit) {
+      _editor.currentState?.focusDesktopSearch();
+      return;
+    }
     if (_page == _DesktopPage.profiles) {
       _searchFocus.requestFocus();
       return;
@@ -303,23 +354,19 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
   }
 
   Future<void> _setTunStack(String? stack) => _withProfileAction(() async {
-    if (_runtime.phase == RuntimePhase.running || _runtime.isBusy) return;
+    if (_runtime.phase == RuntimePhase.running || _runtimeLocked) return;
     await _prefs?.setWindowsTunStack(stack);
   });
 
   Future<void> _requestElevation() async {
-    if (_busy || _runtime.isBusy || _runtime.phase == RuntimePhase.running) {
+    if (_busy || _runtimeLocked || _runtime.phase == RuntimePhase.running) {
       return;
     }
     if (await WindowsKernel.relaunchElevated()) await closeDesktopWindow();
   }
 
   Future<void> _startKernel() async {
-    if (_activeSettings == null ||
-        _busy ||
-        _runtime.isBusy ||
-        _runtime.isTemporaryConfig ||
-        _runtime.restarting) {
+    if (_activeSettings == null || _busy || _runtimeLocked) {
       return;
     }
     if (_tunStack != null && !_admin) {
@@ -333,37 +380,13 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
     }
   }
 
-  Future<void> _showLogs() async {
-    final logs = await _runtime.loadLogs();
-    if (!mounted) return;
-    await showAppDialog<void>(
-      context,
-      width: min(720, MediaQuery.sizeOf(context).width - 48),
-      builder: (context) => EditDialog(
-        title: '内核日志',
-        confirmLabel: '关闭',
-        onConfirm: () => Navigator.pop(context),
-        content: SizedBox(
-          height: 320,
-          child: SingleChildScrollView(
-            child: SelectableText(
-              logs.isEmpty ? '暂无内核日志' : logs.join('\n'),
-              style: monoStyle(context, size: 11),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Future<void> _showCommands() async {
     if (_commandsOpen || _busy || _loading) return;
     final running = _runtime.phase == RuntimePhase.running;
     final active = _profiles
         .where((profile) => profile.fileName == _activeSettings?.fileName)
         .firstOrNull;
-    final canChangeRuntime =
-        !_runtime.isBusy && !_runtime.restarting && !_runtime.isTemporaryConfig;
+    final canChangeRuntime = !_runtimeLocked;
     _commandsOpen = true;
     DesktopCommand? chosen;
     try {
@@ -371,17 +394,20 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
         DesktopCommand(
           icon: Icons.space_dashboard_outlined,
           label: '前往概览',
+          hint: 'Alt+1',
           keywords: '主页 流量',
           run: () => _navigate(_DesktopPage.overview),
         ),
         DesktopCommand(
-          icon: Icons.layers_outlined,
+          icon: Icons.folder_outlined,
           label: '打开配置库',
+          hint: 'Alt+2',
           run: () => _navigate(_DesktopPage.profiles),
         ),
         DesktopCommand(
           icon: Icons.swap_vert_circle_outlined,
           label: '查看连接',
+          hint: 'Alt+3',
           keywords: '流量 进程 规则',
           run: () => _navigate(_DesktopPage.connections),
         ),
@@ -399,9 +425,10 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
           ),
         DesktopCommand(
           icon: Icons.terminal_outlined,
-          label: '查看内核日志',
-          keywords: '日志 诊断',
-          run: _showLogs,
+          label: '诊断与测速',
+          hint: 'Alt+4',
+          keywords: '查看 日志 内核',
+          run: () => _navigate(_DesktopPage.tools),
         ),
         if (active != null)
           DesktopCommand(
@@ -410,10 +437,16 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
             hint: active.name,
             run: () => _open(active),
           ),
-        DesktopCommand(icon: Icons.add, label: '新建配置', run: _create),
+        DesktopCommand(
+          icon: Icons.add,
+          label: '新建配置',
+          hint: 'Ctrl+N',
+          run: _create,
+        ),
         DesktopCommand(
           icon: Icons.file_download_outlined,
           label: '导入配置',
+          hint: 'Ctrl+O',
           run: _import,
         ),
         if (canChangeRuntime)
@@ -440,7 +473,7 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
 
   Future<void> _selectRuntimeProfile(String fileName) =>
       _withProfileAction(() async {
-        if (fileName == _activeSettings?.fileName || _runtime.isBusy) return;
+        if (fileName == _activeSettings?.fileName || _runtimeLocked) return;
         final settings = await SettingsState.load(widget.store, fileName);
         if (!mounted) {
           settings.dispose();
@@ -512,9 +545,13 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
   Future<void> _rename(StoredProfile profile) => _withProfileAction(() async {
     final name = await _askName(profile.name);
     if (name == null || name == profile.name || !mounted) return;
+    final currentProfile = profile.fileName == _current;
     final runningProfile = profile.fileName == _activeSettings?.fileName;
     final renamed = await widget.store.rename(profile.fileName, name);
-    await _load(active: runningProfile ? renamed : null);
+    await _load(
+      select: currentProfile ? renamed : null,
+      active: runningProfile ? renamed : null,
+    );
     if (runningProfile) await _prefs?.setActiveProfile(renamed);
   });
 
@@ -531,6 +568,7 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
     }
     final runningProfile = profile.fileName == _activeSettings?.fileName;
     if (runningProfile) {
+      if (_runtimeLocked) return;
       await _runtime.stop();
       if (_runtime.pid != null) return;
     }
@@ -559,234 +597,331 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
+    final colors = Theme.of(context).colorScheme;
     final selected = _profiles
         .where((item) => item.fileName == _current)
         .firstOrNull;
     final active = _profiles
         .where((item) => item.fileName == _activeSettings?.fileName)
         .firstOrNull;
-
-    return Theme(
-      data: theme.copyWith(
-        visualDensity: VisualDensity.compact,
-        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      ),
-      child: CallbackShortcuts(
-        bindings: {
-          const SingleActivator(LogicalKeyboardKey.keyN, control: true):
-              _create,
-          const SingleActivator(LogicalKeyboardKey.keyO, control: true):
-              _import,
-          const SingleActivator(LogicalKeyboardKey.keyF, control: true):
-              _focusSearch,
-          const SingleActivator(LogicalKeyboardKey.keyK, control: true):
-              _showCommands,
-        },
-        child: Focus(
-          autofocus: true,
-          child: Scaffold(
-            body: LayoutBuilder(
-              builder: (context, bounds) => Row(
-                children: [
-                  SizedBox(
-                    width: bounds.maxWidth >= 1100 ? 184 : 172,
-                    child: Material(
-                      color: colors.surfaceContainerLow,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(18, 13, 16, 22),
-                            child: Row(
-                              children: [
-                                Image.asset(
-                                  'assets/icon/app_icon.png',
-                                  width: 29,
-                                  height: 29,
-                                  filterQuality: FilterQuality.low,
+    final prefs = _prefs;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyN, control: true): _create,
+        const SingleActivator(LogicalKeyboardKey.keyO, control: true): _import,
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+            _focusSearch,
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+            _showCommands,
+        for (final page in _DesktopPage.values)
+          if (page.key case final key?)
+            SingleActivator(key, alt: true): () => _navigate(page),
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          body: Column(
+            children: [
+              const Hairline(),
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, bounds) => Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _sidebar(compact: bounds.maxWidth < 920, active: active),
+                      VerticalDivider(width: 1, color: colors.outlineVariant),
+                      Expanded(
+                        child: _loading
+                            ? const Center(child: CircularProgressIndicator())
+                            : _error != null
+                            ? EmptyHint(
+                                icon: Icons.error_outline,
+                                title: '打开配置库失败',
+                                message: _error,
+                                action: TextButton(
+                                  onPressed: _load,
+                                  child: const Text('重试'),
                                 ),
-                                const SizedBox(width: 10),
-                                Flexible(
-                                  child: Text(
-                                    'ClashDeck',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: display(20, weight: 700),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(11, 0, 11, 14),
-                            child: Column(
-                              children: [
-                                DesktopCommandLauncher(
-                                  onTap: _busy || _loading
-                                      ? null
-                                      : _showCommands,
-                                ),
-                                const SizedBox(height: Insets.md),
-                                _navigation(),
-                              ],
-                            ),
-                          ),
-                          const Spacer(),
-                          const Hairline(),
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(18, 13, 14, 14),
-                            child: Row(
-                              children: [
-                                StatusDot(
-                                  color: runtimeStatusColor(context, _phase),
-                                  size: 7,
-                                ),
-                                const SizedBox(width: 8),
-                                Flexible(
-                                  child: Text(
-                                    _phase == RuntimePhase.idle
-                                        ? '内核未运行'
-                                        : '内核$_activeStatus',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: hintStyle(context),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  VerticalDivider(width: 1, color: colors.outlineVariant),
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: desktopCaptionHeight),
-                      child: _loading
-                          ? const Center(child: CircularProgressIndicator())
-                          : _error != null
-                          ? EmptyHint(
-                              icon: Icons.error_outline,
-                              title: '打开配置库失败',
-                              message: _error,
-                              action: TextButton(
-                                onPressed: _load,
-                                child: const Text('重试'),
-                              ),
-                            )
-                          : FadeTransition(
-                              opacity: _pageFade,
-                              child: SlideTransition(
-                                position: _pageSlide,
-                                child: IndexedStack(
-                                  index: _page.index,
-                                  children: [
-                                    DesktopOverview(
-                                      runtime: _runtime,
-                                      active: active,
-                                      origin:
-                                          _profileInfo[active?.fileName]
-                                              ?.origin ??
-                                          ProfileOrigin.local,
-                                      profile: _activeProfile,
-                                      prefs: _prefs,
-                                      appVersion: _appVersion,
-                                      busy: _busy,
-                                      visible: _page == _DesktopPage.overview,
-                                      connections: _connections,
-                                      tunStack: _tunStack,
-                                      admin: _admin,
-                                      onTunStack: _setTunStack,
-                                      onStart: _startKernel,
-                                      onShowLogs: _showLogs,
-                                      onOpenConnections: () =>
-                                          _navigate(_DesktopPage.connections),
-                                      onInspectProcess: _inspect,
-                                      onOpenProfiles: () =>
-                                          _navigate(_DesktopPage.profiles),
-                                      onEditProfile: () {
-                                        if (active != null) _open(active);
-                                      },
-                                    ),
-                                    ExcludeFocus(
-                                      excluding: _page != _DesktopPage.profiles,
-                                      child: DesktopProfiles(
-                                        profiles: _profiles,
-                                        info: _profileInfo,
-                                        activeFile: active?.fileName,
-                                        activeStatus: _activeStatus,
-                                        switchingFile: _switchingFile,
-                                        search: _search,
-                                        searchFocus: _searchFocus,
-                                        onActivate:
-                                            _busy ||
-                                                _runtime.isBusy ||
-                                                _runtime.restarting ||
-                                                _runtime.isTemporaryConfig
-                                            ? null
-                                            : _selectRuntimeProfile,
-                                        onEdit: _busy ? null : _open,
-                                        onRename: _busy ? null : _rename,
-                                        onDelete: _busy ? null : _delete,
-                                        onCreate: _busy ? null : _create,
-                                        onImport: _busy ? null : _import,
-                                      ),
-                                    ),
-                                    DesktopConnections(
-                                      monitor: _connections,
-                                      visible:
-                                          _page == _DesktopPage.connections,
-                                      searchFocus: _connectionSearchFocus,
-                                      inspectProcess: _inspectProcess,
-                                      onOpenOverview: () =>
-                                          _navigate(_DesktopPage.overview),
-                                    ),
-                                    if (_page != _DesktopPage.edit)
-                                      const SizedBox.shrink()
-                                    else if (selected != null)
-                                      EditorPage(
-                                        key: _editor,
-                                        store: widget.store,
-                                        fileName: selected.fileName,
-                                        displayName: selected.name,
-                                        embedded: true,
-                                        autoSave: false,
-                                        runtime: _runtime,
-                                        isActiveProfile:
-                                            selected.fileName ==
-                                            _activeSettings?.fileName,
-                                        cachedDelays:
-                                            _prefs?.latenciesOf(
-                                              selected.fileName,
-                                            ) ??
-                                            const {},
-                                        onSaved: _load,
-                                      )
-                                    else
-                                      Center(
-                                        child: EmptyHint(
-                                          icon: Icons.folder_open_outlined,
-                                          title: '打开一份配置',
-                                          message: '导入本地 YAML、节点分享链接或订阅地址。',
-                                          action: FilledButton.icon(
-                                            onPressed: _busy ? null : _import,
-                                            icon: const Icon(
-                                              Icons.file_open_outlined,
-                                              size: 17,
-                                            ),
-                                            label: const Text('导入配置'),
+                              )
+                            : FadeTransition(
+                                opacity: _pageFade,
+                                child: SlideTransition(
+                                  position: _pageSlide,
+                                  child: IndexedStack(
+                                    index: _page.index,
+                                    sizing: StackFit.expand,
+                                    children: [
+                                      _pageContent(
+                                        _DesktopPage.overview,
+                                        DesktopOverview(
+                                          runtime: _runtime,
+                                          active: active,
+                                          busy: _busy || _coreChanging,
+                                          testing: _speedTesting,
+                                          visible:
+                                              _page == _DesktopPage.overview,
+                                          connections: _connections,
+                                          tunStack: _tunStack,
+                                          admin: _admin,
+                                          onTunStack: _setTunStack,
+                                          onStart: _startKernel,
+                                          onOpenTools: () =>
+                                              _navigate(_DesktopPage.tools),
+                                          onOpenConnections: () => _navigate(
+                                            _DesktopPage.connections,
                                           ),
+                                          onInspectProcess: _inspect,
+                                          onOpenProfiles: () =>
+                                              _navigate(_DesktopPage.profiles),
                                         ),
                                       ),
-                                  ],
+                                      _pageContent(
+                                        _DesktopPage.profiles,
+                                        DesktopProfiles(
+                                          profiles: _profiles,
+                                          info: _profileInfo,
+                                          activeFile: active?.fileName,
+                                          activeStatus: _activeStatus,
+                                          switchingFile: _switchingFile,
+                                          search: _search,
+                                          searchFocus: _searchFocus,
+                                          onActivate: _busy || _runtimeLocked
+                                              ? null
+                                              : _selectRuntimeProfile,
+                                          onEdit: _busy ? null : _open,
+                                          onRename: _busy ? null : _rename,
+                                          onDelete: _busy || _speedTesting
+                                              ? null
+                                              : _delete,
+                                          onCreate: _busy ? null : _create,
+                                          onImport: _busy ? null : _import,
+                                        ),
+                                      ),
+                                      _pageContent(
+                                        _DesktopPage.connections,
+                                        DesktopConnections(
+                                          monitor: _connections,
+                                          visible:
+                                              _page == _DesktopPage.connections,
+                                          searchFocus: _connectionSearchFocus,
+                                          inspectProcess: _inspectProcess,
+                                          onOpenOverview: () =>
+                                              _navigate(_DesktopPage.overview),
+                                        ),
+                                      ),
+                                      _pageContent(
+                                        _DesktopPage.tools,
+                                        prefs == null
+                                            ? const SizedBox.shrink()
+                                            : DesktopTools(
+                                                runtime: _runtime,
+                                                prefs: prefs,
+                                                visible:
+                                                    _page == _DesktopPage.tools,
+                                                profileName: active?.name,
+                                                nodes: [
+                                                  for (final node
+                                                      in _activeProfile.proxies)
+                                                    node.name,
+                                                ],
+                                                appVersion: _appVersion,
+                                                searchFocus: _logSearchFocus,
+                                                canTest:
+                                                    !_busy && !_runtimeLocked,
+                                                onTesting: (testing) =>
+                                                    setState(
+                                                      () => _speedTesting =
+                                                          testing,
+                                                    ),
+                                              ),
+                                      ),
+                                      if (_page == _DesktopPage.edit &&
+                                          selected != null)
+                                        EditorPage(
+                                          key: _editor,
+                                          store: widget.store,
+                                          fileName: selected.fileName,
+                                          displayName: selected.name,
+                                          embedded: true,
+                                          autoSave: false,
+                                          runtime: _runtime,
+                                          isActiveProfile:
+                                              selected.fileName ==
+                                              active?.fileName,
+                                          cachedDelays:
+                                              _prefs?.latenciesOf(
+                                                selected.fileName,
+                                              ) ??
+                                              const {},
+                                          onSaved: _load,
+                                          onDesktopBack: () =>
+                                              _navigate(_DesktopPage.profiles),
+                                        )
+                                      else
+                                        const SizedBox.shrink(),
+                                    ],
+                                  ),
                                 ),
                               ),
-                            ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              _statusBar(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _pageContent(_DesktopPage page, Widget child) => TickerMode(
+    enabled: _page == page,
+    child: ExcludeFocus(
+      excluding: _page != page,
+      child: FocusTraversalGroup(child: child),
+    ),
+  );
+
+  Widget _sidebar({required bool compact, required StoredProfile? active}) {
+    final colors = Theme.of(context).colorScheme;
+    final selected = _page == _DesktopPage.edit ? _DesktopPage.profiles : _page;
+    final command = _busy || _loading ? null : _showCommands;
+    return SizedBox(
+      width: compact ? 58 : 195,
+      child: Material(
+        color: colors.surfaceContainerLow,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            compact ? 7 : 12,
+            17,
+            compact ? 7 : 12,
+            12,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              DesktopCommandLauncher(compact: compact, onTap: command),
+              const SizedBox(height: 18),
+              Expanded(
+                child: ListView(
+                  primary: false,
+                  padding: EdgeInsets.zero,
+                  children: [
+                    for (final page in _DesktopPage.values)
+                      if (page.key != null)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
+                          child: _navigationItem(
+                            page,
+                            selected == page,
+                            compact,
+                          ),
+                        ),
+                  ],
+                ),
+              ),
+              if (!compact && active != null)
+                Tooltip(
+                  message: active.fileName,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colors.surfaceContainer,
+                      border: Border.all(color: colors.outlineVariant),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.description_outlined,
+                          size: 17,
+                          color: colors.primary,
+                        ),
+                        const SizedBox(width: 9),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            spacing: 4,
+                            children: [
+                              Text('当前配置', style: hintStyle(context)),
+                              Text(
+                                active.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: colors.onSurface,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
                   ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _navigationItem(_DesktopPage page, bool selected, bool compact) {
+    final colors = Theme.of(context).colorScheme;
+    final shortcut = 'Alt+${page.index + 1}';
+    final radius = BorderRadius.circular(8);
+    return Tooltip(
+      message: compact ? '${page.label}  $shortcut' : shortcut,
+      child: Semantics(
+        label: compact ? page.label : null,
+        selected: selected,
+        button: true,
+        child: Material(
+          color: selected ? colors.primaryContainer : Colors.transparent,
+          borderRadius: radius,
+          child: AppInkWell(
+            key: ValueKey('desktop-nav-${page.name}'),
+            borderRadius: radius,
+            pressScale: false,
+            onTap: _busy ? null : () => _navigate(page),
+            hoverColor: colors.primary.withValues(alpha: 0.08),
+            focusColor: colors.primary.withValues(alpha: 0.13),
+            child: SizedBox(
+              height: 41,
+              child: Row(
+                mainAxisAlignment: compact
+                    ? MainAxisAlignment.center
+                    : MainAxisAlignment.start,
+                children: [
+                  if (!compact) const SizedBox(width: 11),
+                  Icon(
+                    page.icon,
+                    size: 19,
+                    color: selected ? colors.primary : colors.onSurfaceVariant,
+                  ),
+                  if (!compact) ...[
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        page.label,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: selected
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                          color: selected
+                              ? colors.onPrimaryContainer
+                              : colors.onSurface,
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -796,85 +931,48 @@ class _DesktopWorkspaceState extends State<DesktopWorkspace>
     );
   }
 
-  Widget _navigation() {
-    const destinations = [
-      (_DesktopPage.overview, Icons.space_dashboard_outlined, '概览'),
-      (_DesktopPage.profiles, Icons.layers_outlined, '配置'),
-      (_DesktopPage.connections, Icons.swap_vert_circle_outlined, '连接'),
-    ];
-    const height = 42.0;
-    const step = height + Insets.xs;
+  Widget _statusBar() {
     final colors = Theme.of(context).colorScheme;
-    final selected = _page == _DesktopPage.edit ? _DesktopPage.profiles : _page;
-    final motion = Motion.of(context);
-    final radius = BorderRadius.circular(Radiuses.sm);
-    return Stack(
-      children: [
-        AnimatedPositioned(
-          duration: motion.reduceMotion ? Duration.zero : motion.expand,
-          curve: motion.enter,
-          top: selected.index * step,
-          left: 0,
-          right: 0,
-          height: height,
-          child: IgnorePointer(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: radius,
-                border: Border.all(
-                  color: colors.primary.withValues(alpha: 0.19),
-                ),
-                gradient: LinearGradient(
-                  colors: [
-                    colors.primary.withValues(alpha: 0.19),
-                    colors.primary.withValues(alpha: 0.06),
-                  ],
-                ),
+    final color = _speedTesting
+        ? context.semantic.warn
+        : runtimeStatusColor(context, _phase);
+    final mode = switch (_tunStack) {
+      'gvisor' => 'TUN · gVisor',
+      'system' => 'TUN · System',
+      'mixed' => 'TUN · Mixed',
+      _ => '本地代理端口',
+    };
+    return Material(
+      color: colors.surfaceContainerLow,
+      child: Column(
+        children: [
+          const Hairline(),
+          SizedBox(
+            height: 28,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 13),
+              child: Row(
+                children: [
+                  StatusDot(color: color, size: 6),
+                  const SizedBox(width: 7),
+                  Text(
+                    _kernelStatus,
+                    style: TextStyle(fontSize: 11, color: color),
+                  ),
+                  const SizedBox(width: 12),
+                  Text(mode, style: hintStyle(context)),
+                  const Spacer(),
+                  if (_appVersion.isNotEmpty)
+                    Text(
+                      'v$_appVersion',
+                      style: mono(10, color: colors.onSurfaceVariant),
+                    ),
+                ],
               ),
             ),
           ),
-        ),
-        Column(
-          spacing: Insets.xs,
-          children: [
-            for (final (page, icon, label) in destinations)
-              SizedBox(
-                height: height,
-                child: DesktopHover(
-                  borderRadius: radius,
-                  enabled: !_busy,
-                  intensity: 0.82,
-                  child: Material(
-                    type: MaterialType.transparency,
-                    child: ListTile(
-                      dense: true,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: Insets.md,
-                      ),
-                      selected: selected == page,
-                      hoverColor: Colors.transparent,
-                      shape: RoundedRectangleBorder(borderRadius: radius),
-                      leading: AnimatedScale(
-                        scale: selected == page ? 1.08 : 1,
-                        duration: motion.reduceMotion
-                            ? Duration.zero
-                            : motion.fast,
-                        curve: motion.enter,
-                        child: Icon(icon, size: 19),
-                      ),
-                      title: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      onTap: _busy ? null : () => _navigate(page),
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ],
+        ],
+      ),
     );
   }
 }

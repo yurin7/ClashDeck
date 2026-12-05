@@ -5,6 +5,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -19,6 +22,10 @@ import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 建立 TUN 并把 fd 交给内核子进程。
@@ -91,22 +98,53 @@ class ClashVpnService : VpnService() {
 
     }
 
-    private var bootThread: Thread? = null
+    private val lifecycleExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "clashdeck-vpn-lifecycle").apply { isDaemon = true }
+    }
+    private val networkResetScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "clashdeck-net-reset").apply { isDaemon = true }
+    }
+    private val bootGeneration = AtomicLong(0L)
+    @Volatile
+    private var lastStartId: Int = 0
     @Volatile
     private var tunFd: Int = -1
     @Volatile
+    private var activeTunStack: String? = null
+    @Volatile
+    private var activePort: Int = 9090
+    @Volatile
+    private var activeSecret: String? = null
+    @Volatile
     private var socketProtector: CoreSocketProtector? = null
+    @Volatile
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var lastNetworkHandle: Long? = null
+    @Volatile
+    private var pendingResetTask: ScheduledFuture<*>? = null
     private var fromAction: Boolean = false
     private var profileName: String = ""
     private var globalExit: String = ""
     private var trafficThread: Thread? = null
+    @Volatile
+    private var activeTrafficConnection: HttpURLConnection? = null
     private var notificationRates: String? = null
+    private var lastNotificationAtMs: Long = 0L
+
+    val currentTunFd: Int get() = tunFd
+    val currentTunStack: String? get() = activeTunStack
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {
+                val gen = bootGeneration.incrementAndGet()
                 fromAction = intent.getBooleanExtra(EXTRA_FROM_ACTION, false)
-                shutdown("用户断开")
+                lifecycleExecutor.execute {
+                    if (bootGeneration.get() != gen) return@execute
+                    shutdown("用户断开")
+                }
                 return START_NOT_STICKY
             }
 
@@ -163,13 +201,10 @@ class ClashVpnService : VpnService() {
                 RuntimePrefs.setKernel(this, RuntimePrefs.STATE_STARTING)
                 stopTrafficUpdates()
                 promoteToForeground()
-                bootThread?.interrupt()
-                bootThread = Thread(
-                    { boot(File(workDir), port, secret, proxyMode, routeMode, routeApps, mtu, tunAddress, tunStack, ipv6) },
-                    "clashdeck-boot",
-                ).also {
-                    it.isDaemon = true
-                    it.start()
+                val gen = bootGeneration.incrementAndGet()
+                lifecycleExecutor.execute {
+                    if (bootGeneration.get() != gen) return@execute
+                    boot(gen, File(workDir), port, secret, proxyMode, routeMode, routeApps, mtu, tunAddress, tunStack, ipv6)
                 }
                 return START_NOT_STICKY
             }
@@ -183,12 +218,16 @@ class ClashVpnService : VpnService() {
     }
 
     override fun onRevoke() {
-        shutdown("系统撤销了 VPN 授权")
+        val gen = bootGeneration.incrementAndGet()
+        lifecycleExecutor.execute {
+            if (bootGeneration.get() == gen) shutdown("系统撤销了 VPN 授权")
+        }
         super.onRevoke()
     }
 
     override fun onDestroy() {
-        bootThread?.interrupt()
+        bootGeneration.incrementAndGet()
+        unregisterNetworkMonitor()
         MihomoCore.stop()
         stopTrafficUpdates()
         closeTun()
@@ -197,12 +236,36 @@ class ClashVpnService : VpnService() {
         if (!RuntimePrefs.isRunning(this) && RuntimePrefs.kernelState(this) != RuntimePrefs.STATE_ERROR) {
             RuntimePrefs.setKernel(this, RuntimePrefs.STATE_STOPPED)
         }
+        lifecycleExecutor.shutdownNow()
+        networkResetScheduler.shutdownNow()
         super.onDestroy()
+    }
+
+    fun onCoreExited(code: Int) {
+        val gen = bootGeneration.get()
+        lifecycleExecutor.execute {
+            if (bootGeneration.get() != gen || MihomoCore.isRunning) return@execute
+            val message = "内核意外退出（code=$code）"
+            lastError = message
+            running = false
+            stopTrafficUpdates()
+            unregisterNetworkMonitor()
+            closeTun()
+            RuntimePrefs.setKernel(this, RuntimePrefs.STATE_ERROR, error = message)
+            runCatching {
+                refreshNotification(force = true)
+                ClashTileService.refresh(this)
+                ClashWidgetProvider.refresh(this)
+            }
+            stopForegroundCompat()
+            stopSelfCompat()
+        }
     }
 
     // ----------------------------------------------------------------- 启动
 
     private fun boot(
+        gen: Long,
         workDir: File,
         port: Int,
         secret: String?,
@@ -215,17 +278,25 @@ class ClashVpnService : VpnService() {
         ipv6: Boolean,
     ) {
         lastError = null
+        activePort = port
+        activeSecret = secret
         RuntimeBridge.notifyState("starting")
         try {
             workDir.mkdirs()
+            unregisterNetworkMonitor()
             MihomoCore.stop()
             closeTun()
+            if (bootGeneration.get() != gen) return
 
             // 仅代理端口模式：不建 TUN，内核只开 mixed-port / REST。
             if (proxyMode == "port") {
+                activeTunStack = null
                 MihomoCore.log("仅代理端口模式：跳过 TUN")
                 RuntimeBridge.requestConfig(0, port, secret, tunStack) { yaml ->
-                    startCore(workDir, yaml, 0, port, secret)
+                    lifecycleExecutor.execute {
+                        if (bootGeneration.get() != gen) return@execute
+                        startCore(gen, workDir, yaml, 0, port, secret)
+                    }
                 }
                 return
             }
@@ -236,12 +307,21 @@ class ClashVpnService : VpnService() {
                 fail("建立 VPN 失败：没有拿到授权或系统拒绝")
                 return
             }
+            if (bootGeneration.get() != gen) {
+                runCatching { descriptor.close() }
+                return
+            }
             val fd = handOver(descriptor)
+            activeTunStack = tunStack
             val protector = if (systemTcp) CoreSocketProtector(this) else null
             socketProtector = protector
+            registerNetworkMonitor()
             MihomoCore.log("TUN 已建立，fd=$fd，协议栈=$tunStack")
             RuntimeBridge.requestConfig(fd, port, secret, tunStack) { yaml ->
-                startCore(workDir, yaml, fd, port, secret, protector)
+                lifecycleExecutor.execute {
+                    if (bootGeneration.get() != gen) return@execute
+                    startCore(gen, workDir, yaml, fd, port, secret, protector)
+                }
             }
         } catch (t: Throwable) {
             fail("启动异常：${t.message}")
@@ -249,6 +329,7 @@ class ClashVpnService : VpnService() {
     }
 
     private fun startCore(
+        gen: Long,
         workDir: File,
         yaml: String?,
         tunFd: Int,
@@ -256,44 +337,119 @@ class ClashVpnService : VpnService() {
         secret: String?,
         protector: CoreSocketProtector? = null,
     ) {
-        Thread({
-            try {
-                if (tunFd > 0 && (this.tunFd != tunFd || socketProtector !== protector)) return@Thread
-                // Flutter engine 不在（从磁贴 / 小组件冷启动）时拿不到 Dart 现算的
-                // 配置：用 App 内启动时留下的 tpl + 本次真实 fd 回填。
-                val fromEngine = yaml?.takeIf { it.isNotBlank() }
-                val resolved = fromEngine ?: RuntimeTemplate.materialize(workDir, tunFd)
-                if (resolved == null) {
-                    fail("缺少运行配置模板，请先在 App 内启动一次内核")
-                    return@Thread
-                }
-                MihomoCore.log(
-                    if (fromEngine != null) {
-                        "运行配置来自 Dart 回调（tun fd=$tunFd）"
-                    } else {
-                        "冷启动：Dart 引擎不可用，改用 runtime.yaml.tpl（tun fd=$tunFd）"
-                    },
-                )
-                val configFile = File(workDir, "runtime.yaml")
-                configFile.writeText(resolved)
-                val binary = File(applicationInfo.nativeLibraryDir, "libmihomo.so")
-                val error = MihomoCore.start(binary, workDir, configFile, tunFd, protector?.name)
-                if (error != null) {
-                    fail(error)
-                } else {
-                    val pid = MihomoCore.pid
-                    running = true
-                    RuntimePrefs.setKernel(this, RuntimePrefs.STATE_RUNNING, pid = pid)
-                    runCatching { refreshNotification(); ClashWidgetProvider.refresh(this) }
-                    startTrafficUpdates(port, secret, pid)
-                    RuntimeBridge.notifyState("running", pid = pid)
-                }
-            } catch (t: Throwable) {
-                fail("写入配置或启动内核失败：${t.message}")
+        try {
+            if (bootGeneration.get() != gen) return
+            if (tunFd > 0 && (this.tunFd != tunFd || socketProtector !== protector)) return
+            // Flutter engine 不在（从磁贴 / 小组件冷启动）时拿不到 Dart 现算的
+            // 配置：用 App 内启动时留下的 tpl + 本次真实 fd 回填。
+            val fromEngine = yaml?.takeIf { it.isNotBlank() }
+            val resolved = fromEngine ?: RuntimeTemplate.materialize(workDir, tunFd)
+            if (resolved == null) {
+                fail("缺少运行配置模板，请先在 App 内启动一次内核")
+                return
             }
-        }, "clashdeck-start").also {
-            it.isDaemon = true
-            it.start()
+            MihomoCore.log(
+                if (fromEngine != null) {
+                    "运行配置来自 Dart 回调（tun fd=$tunFd）"
+                } else {
+                    "冷启动：Dart 引擎不可用，改用 runtime.yaml.tpl（tun fd=$tunFd）"
+                },
+            )
+            val configFile = File(workDir, "runtime.yaml")
+            configFile.writeText(resolved)
+            val binary = File(applicationInfo.nativeLibraryDir, "libmihomo.so")
+            val error = MihomoCore.start(binary, workDir, configFile, tunFd, protector?.name)
+            if (error != null) {
+                fail(error)
+            } else {
+                val pid = MihomoCore.pid
+                running = true
+                RuntimePrefs.setKernel(this, RuntimePrefs.STATE_RUNNING, pid = pid)
+                runCatching { refreshNotification(force = true); ClashWidgetProvider.refresh(this) }
+                startTrafficUpdates(port, secret, pid)
+                RuntimeBridge.notifyState("running", pid = pid)
+            }
+        } catch (t: Throwable) {
+            fail("写入配置或启动内核失败：${t.message}")
+        }
+    }
+
+    private fun registerNetworkMonitor() {
+        unregisterNetworkMonitor()
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        lastNetworkHandle = null
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                runCatching { setUnderlyingNetworks(arrayOf(network)) }
+                val handle = network.networkHandle
+                val previous = lastNetworkHandle
+                lastNetworkHandle = handle
+                if (previous != null && previous != handle) {
+                    MihomoCore.log("底层网络切换，准备重置内核连接与 DNS 缓存")
+                    scheduleCoreNetworkReset()
+                }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                runCatching { setUnderlyingNetworks(arrayOf(network)) }
+                val handle = network.networkHandle
+                if (lastNetworkHandle == null) {
+                    lastNetworkHandle = handle
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (lastNetworkHandle == network.networkHandle) {
+                    runCatching { setUnderlyingNetworks(null) }
+                }
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }.onFailure {
+            MihomoCore.log("注册网络状态监听失败（忽略）：${it.message}")
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        pendingResetTask?.cancel(false)
+        pendingResetTask = null
+        lastNetworkHandle = null
+        val callback = networkCallback
+        networkCallback = null
+        if (callback != null) {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            runCatching { cm?.unregisterNetworkCallback(callback) }
+        }
+    }
+
+    private fun scheduleCoreNetworkReset() {
+        pendingResetTask?.cancel(false)
+        pendingResetTask = networkResetScheduler.schedule({
+            if (!running || !MihomoCore.isRunning) return@schedule
+            val port = activePort
+            val secret = activeSecret
+            resetMihomoEndpoint(port, secret, "DELETE", "/connections")
+            resetMihomoEndpoint(port, secret, "POST", "/cache/dns/flush")
+        }, 500, TimeUnit.MILLISECONDS)
+    }
+
+    private fun resetMihomoEndpoint(port: Int, secret: String?, method: String, path: String) {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL("http://127.0.0.1:$port$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 2_000
+                readTimeout = 2_000
+                instanceFollowRedirects = false
+                if (!secret.isNullOrEmpty()) setRequestProperty("Authorization", "Bearer $secret")
+            }
+            conn.responseCode
+        } catch (_: Throwable) {
+            // 忽略网络瞬断期间的 REST 失败
+        } finally {
+            conn?.disconnect()
         }
     }
 
@@ -312,6 +468,17 @@ class ClashVpnService : VpnService() {
         return ip to prefix
     }
 
+    private fun tunDnsFor(tunIp: String): String {
+        val parts = tunIp.split('.')
+        if (parts.size == 4) {
+            val last = parts[3].toIntOrNull()
+            if (last != null && last in 1..253) {
+                return "${parts[0]}.${parts[1]}.${parts[2]}.${last + 1}"
+            }
+        }
+        return TUN_DNS
+    }
+
     private fun establishTun(
         routeMode: String,
         routeApps: List<String>,
@@ -326,7 +493,7 @@ class ClashVpnService : VpnService() {
             .setSession("ClashDeck")
             .setMtu(if (mtu > 0) mtu else TUN_MTU)
             .addAddress(tunIp, tunPrefix)
-            .addDnsServer(TUN_DNS)
+            .addDnsServer(tunDnsFor(tunIp))
             .addRoute("0.0.0.0", 0)
 
         // 系统 TCP 的回包需要走本 VPN。出站套接字经 protect() 走上游网络。
@@ -392,7 +559,7 @@ class ClashVpnService : VpnService() {
         lastError = message
         running = false
         RuntimePrefs.setKernel(this, RuntimePrefs.STATE_ERROR, error = message)
-        runCatching { refreshNotification(); ClashWidgetProvider.refresh(this) }
+        runCatching { refreshNotification(force = true); ClashWidgetProvider.refresh(this) }
         MihomoCore.log("启动失败：$message")
         RuntimeBridge.notifyState("error", message = message)
         // 失败后的收尾不再发 "stopped"，否则会把刚报的错误状态冲掉。
@@ -400,10 +567,12 @@ class ClashVpnService : VpnService() {
     }
 
     private fun shutdown(reason: String?, notify: Boolean = true) {
+        unregisterNetworkMonitor()
         MihomoCore.stop()
         stopTrafficUpdates()
         closeTun()
         running = false
+        activeTunStack = null
         if (reason != null) MihomoCore.log("内核停止：$reason")
         if (notify) RuntimeBridge.notifyState("stopped", message = reason)
         if (lastError == null) {
@@ -414,12 +583,17 @@ class ClashVpnService : VpnService() {
             }
         }
         stopForegroundCompat()
-        stopSelf()
+        stopSelfCompat()
         if (fromAction) {
-            // 磁贴 / 小组件 / 通知发起的停止：通知消失后直接结束进程。
+            // 磁贴 / 小组件 / 通知发起的停止：确认内核已退出后再结束进程。
             fromAction = false
             Process.killProcess(Process.myPid())
         }
+    }
+
+    private fun stopSelfCompat() {
+        val id = lastStartId
+        if (id > 0) stopSelf(id) else stopSelf()
     }
 
     private fun closeTun() {
@@ -454,6 +628,10 @@ class ClashVpnService : VpnService() {
     private fun stopTrafficUpdates() {
         trafficThread?.interrupt()
         trafficThread = null
+        activeTrafficConnection?.let { conn ->
+            runCatching { conn.disconnect() }
+        }
+        activeTrafficConnection = null
         notificationRates = null
     }
 
@@ -468,6 +646,7 @@ class ClashVpnService : VpnService() {
                 instanceFollowRedirects = false
                 if (!secret.isNullOrEmpty()) setRequestProperty("Authorization", "Bearer $secret")
             }
+            activeTrafficConnection = connection
             try {
                 if (connection.responseCode == HttpURLConnection.HTTP_OK) {
                     connection.inputStream.bufferedReader().use { reader ->
@@ -487,6 +666,7 @@ class ClashVpnService : VpnService() {
             } catch (_: IOException) {
                 // 内核 REST 可能还在启动，或在重载配置期间断流。
             } finally {
+                if (activeTrafficConnection === connection) activeTrafficConnection = null
                 connection.disconnect()
             }
             updateNotificationRates(thread, null)
@@ -502,8 +682,10 @@ class ClashVpnService : VpnService() {
     @Synchronized
     private fun updateNotificationRates(thread: Thread, rates: String?) {
         if (trafficThread !== thread || notificationRates == rates) return
+        val now = System.currentTimeMillis()
+        if (rates != null && now - lastNotificationAtMs < 2_000L) return
         notificationRates = rates
-        refreshNotification()
+        refreshNotification(force = rates == null)
     }
 
     private fun formatRate(bytesPerSecond: Long): String = when {
@@ -521,7 +703,10 @@ class ClashVpnService : VpnService() {
     }
 
     @Synchronized
-    private fun refreshNotification() {
+    private fun refreshNotification(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastNotificationAtMs < 2_000L) return
+        lastNotificationAtMs = now
         val manager = getSystemService(NotificationManager::class.java)
         manager.notify(NOTIFICATION_ID, buildNotification())
     }

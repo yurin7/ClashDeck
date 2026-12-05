@@ -257,9 +257,13 @@ class _Authority {
 /// raw `@` inside a password (`user:p@ss@host:443`). A path suffix such as the
 /// `/` in `vless://u@h:443/?...` is ignored.
 _Authority? _parseAuthority(String head, {bool requirePort = true}) {
-  final int at = head.lastIndexOf('@');
-  final String rawUserInfo = at < 0 ? '' : head.substring(0, at);
-  final String hostPart = at < 0 ? head : head.substring(at + 1);
+  final int slash = head.indexOf('/');
+  final String authorityPart = slash < 0 ? head : head.substring(0, slash);
+  final int at = authorityPart.lastIndexOf('@');
+  final String rawUserInfo = at < 0 ? '' : authorityPart.substring(0, at);
+  final String hostPart = at < 0
+      ? authorityPart
+      : authorityPart.substring(at + 1);
   final _HostPort? hostPort = _parseHostPort(hostPart);
   if (hostPort == null) {
     return null;
@@ -565,7 +569,8 @@ Map<String, Object?>? _parseVless(_RawLink raw) {
   final String security = _param(params, 'security').toLowerCase();
   final bool tls =
       security == 'tls' || security == 'reality' || security == 'xtls';
-  final String network = _network(_param(params, 'type'));
+  final String rawNetwork = _network(_param(params, 'type'));
+  final String network = rawNetwork;
   final int port = authority.port!;
 
   final Map<String, Object?> proxy = <String, Object?>{
@@ -611,17 +616,17 @@ Map<String, Object?>? _parseVless(_RawLink raw) {
 
   final String path = _param(params, 'path');
   final String host = _param(params, 'host');
-  if (network == 'ws') {
-    proxy['ws-opts'] = _wsOpts(
-      path: path,
-      host: host,
-      extra: _earlyData(params),
-    );
-  } else if (network == 'httpupgrade') {
+  if (rawNetwork == 'httpupgrade') {
     proxy['ws-opts'] = _wsOpts(
       path: path,
       host: host,
       httpUpgrade: true,
+      extra: _earlyData(params),
+    );
+  } else if (network == 'ws') {
+    proxy['ws-opts'] = _wsOpts(
+      path: path,
+      host: host,
       extra: _earlyData(params),
     );
   } else if (network == 'grpc') {
@@ -738,7 +743,8 @@ Map<String, Object?>? _parseTrojan(_RawLink raw) {
     return null;
   }
   final Map<String, String> params = _parseQuery(raw.query);
-  final String network = _network(_param(params, 'type'));
+  final String rawNetwork = _network(_param(params, 'type'));
+  final String network = rawNetwork;
   final int port = authority.port!;
 
   final Map<String, Object?> proxy = <String, Object?>{
@@ -796,20 +802,21 @@ Map<String, Object?>? _parseSs(_RawLink raw) {
     // SIP002: ss://base64(method:password)@host:port
     final String userInfo = head.substring(0, at);
     hostPart = head.substring(at + 1);
-    final String? decoded = _base64Text(userInfo);
+    final String decodedUserInfo = _decode(userInfo);
+    final String? decoded =
+        _base64Text(userInfo) ?? _base64Text(decodedUserInfo);
     if (decoded != null && decoded.contains(':')) {
       final int colon = decoded.indexOf(':');
       cipher = decoded.substring(0, colon).trim();
       password = decoded.substring(colon + 1);
     } else {
       // Some exporters percent-encode a plain `method:password` instead.
-      final String plain = _decode(userInfo);
-      final int colon = plain.indexOf(':');
+      final int colon = decodedUserInfo.indexOf(':');
       if (colon < 0) {
         return null;
       }
-      cipher = plain.substring(0, colon).trim();
-      password = plain.substring(colon + 1);
+      cipher = decodedUserInfo.substring(0, colon).trim();
+      password = decodedUserInfo.substring(colon + 1);
     }
   } else {
     // Legacy: ss://base64(method:password@host:port)
@@ -1063,17 +1070,18 @@ Map<String, Object?>? _parseSsr(_RawLink raw) {
     }
   }
 
-  // host:port:protocol:method:obfs:base64(password)
+  // host:port:protocol:method:obfs:base64(password) — parse from right for IPv6 hosts.
   final List<String> fields = main.split(':');
   if (fields.length < 6) {
     return null;
   }
-  final String host = fields[0].trim();
-  final int? port = int.tryParse(fields[1].trim());
-  final String protocol = fields[2].trim();
-  final String method = fields[3].trim();
-  final String obfs = fields[4].trim();
-  final String passwordRaw = fields.sublist(5).join(':').trim();
+  final int tailStart = fields.length - 5;
+  final String host = fields.sublist(0, tailStart).join(':').trim();
+  final int? port = int.tryParse(fields[tailStart].trim());
+  final String protocol = fields[tailStart + 1].trim();
+  final String method = fields[tailStart + 2].trim();
+  final String obfs = fields[tailStart + 3].trim();
+  final String passwordRaw = fields[tailStart + 4].trim();
   if (host.isEmpty || port == null || port < 1 || port > 65535) {
     return null;
   }
@@ -1100,12 +1108,17 @@ Map<String, Object?>? _parseSsr(_RawLink raw) {
     'obfs': obfs.isEmpty ? 'plain' : obfs,
   };
   final String protocolParam = _decodeSsrParam(
-    _param(params, 'protocol-param'),
+    _param(params, 'protoparam').isNotEmpty
+        ? _param(params, 'protoparam')
+        : _param(params, 'protocol-param'),
   );
   if (protocolParam.isNotEmpty) {
     proxy['protocol-param'] = protocolParam;
   }
-  final String obfsParam = _decodeSsrParam(_param(params, 'obfs-param'));
+  final String obfsParamRaw = _param(params, 'obfsparam').isNotEmpty
+      ? _param(params, 'obfsparam')
+      : _param(params, 'obfs-param');
+  final String obfsParam = _decodeSsrParam(obfsParamRaw);
   if (obfsParam.isNotEmpty) {
     proxy['obfs-param'] = obfsParam;
   }

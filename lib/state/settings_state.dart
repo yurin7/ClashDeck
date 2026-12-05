@@ -22,6 +22,7 @@ class SettingsState extends ChangeNotifier {
 
   YamlDoc _doc;
   AppSettings app;
+  Future<void> _metaWriteQueue = Future<void>.value();
 
   static Future<SettingsState> load(ProfileStore store, String fileName) async {
     final text = await store.read(fileName);
@@ -117,7 +118,9 @@ class SettingsState extends ChangeNotifier {
     final meta = await store.readMeta(fileName);
     _subscriptionUrl = meta['subscriptionUrl'] as String?;
     final raw = meta['app'];
-    if (raw is Map) app = AppSettings.fromJson(raw.cast<String, Object?>());
+    app = raw is Map
+        ? AppSettings.fromJson(raw.cast<String, Object?>())
+        : AppSettings.defaults;
     notifyListeners();
   }
 
@@ -125,7 +128,9 @@ class SettingsState extends ChangeNotifier {
     final meta = await store.readMeta(fileName);
     _subscriptionUrl = meta['subscriptionUrl'] as String?;
     final raw = meta['app'];
-    if (raw is Map) app = AppSettings.fromJson(raw.cast<String, Object?>());
+    app = raw is Map
+        ? AppSettings.fromJson(raw.cast<String, Object?>())
+        : AppSettings.defaults;
     notifyListeners();
   }
 
@@ -236,12 +241,14 @@ class SettingsState extends ChangeNotifier {
 
   Future<void> _updateApp(AppSettings next, {bool writeFile = true}) async {
     app = next;
-    if (writeFile) {
+    notifyListeners();
+    if (!writeFile) return;
+    _metaWriteQueue = _metaWriteQueue.then((_) async {
       final meta = await store.readMeta(fileName);
       meta['app'] = next.toJson();
       await store.writeMeta(fileName, meta);
-    }
-    notifyListeners();
+    });
+    await _metaWriteQueue;
   }
 
   static bool _deepEquals(Object? a, Object? b) {

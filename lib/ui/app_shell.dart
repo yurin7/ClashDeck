@@ -144,6 +144,8 @@ class _AppShellState extends State<AppShell>
   void dispose() {
     _pulseReveal.dispose();
     _pager.dispose();
+    _settings?.removeListener(_onSettingsChanged);
+    _settings?.dispose();
     _runtime.dispose();
     super.dispose();
   }
@@ -207,14 +209,19 @@ class _AppShellState extends State<AppShell>
     if (active != null) {
       settings = await SettingsState.load(widget.store, active);
     }
-    if (!mounted) return;
-    _settings?.removeListener(_onSettingsChanged);
+    if (!mounted) {
+      settings?.dispose();
+      return;
+    }
+    final oldSettings = _settings;
+    oldSettings?.removeListener(_onSettingsChanged);
     setState(() {
       _profiles = items;
       _activeFileName = active;
       _settings = settings;
     });
     settings?.addListener(_onSettingsChanged);
+    oldSettings?.dispose();
     if (active != null && active != _prefs?.activeProfile) {
       await _prefs?.setActiveProfile(active);
     }

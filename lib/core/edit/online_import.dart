@@ -111,6 +111,14 @@ Future<OnlineImportPlan> planOnlineImport(
   final skippedIds = <String>[];
   final failedIds = <String>[];
   final toApply = <FetchedPreset>[];
+  final cachedBodies = <String, String?>{};
+
+  Future<String?> readCached(String id) async {
+    if (cachedBodies.containsKey(id)) return cachedBodies[id];
+    final body = await cachedBody!(id);
+    cachedBodies[id] = body;
+    return body;
+  }
 
   for (final item in items) {
     final id = item.preset.id;
@@ -133,7 +141,7 @@ Future<OnlineImportPlan> planOnlineImport(
           : ruleCacheBodyFromRaw(item.text!, body.behavior);
       var sameAsCached = false;
       for (final other in existing.keys) {
-        final cached = await cachedBody(other);
+        final cached = await readCached(other);
         if (cached != null && cached == text) {
           sameAsCached = true;
           break;

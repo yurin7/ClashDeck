@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:path_provider/path_provider.dart';
 
@@ -109,12 +110,22 @@ class ProfileStore {
     );
   }
 
+  static final Random _rand = Random();
+  static int _tmpCounter = 0;
+
+  static File _tempFile(String targetPath) {
+    final id =
+        '${DateTime.now().microsecondsSinceEpoch}_${_tmpCounter++}_${_rand.nextInt(1 << 20)}';
+    return File('$targetPath.$id.tmp');
+  }
+
   Future<void> write(String fileName, String text) async {
     if (!await dir.exists()) await dir.create(recursive: true);
     // 先写临时文件再改名，避免写到一半被杀进程留下半截配置。
-    final tmp = File('${_path(fileName)}.tmp');
+    final target = _path(fileName);
+    final tmp = _tempFile(target);
     await tmp.writeAsString(text, flush: true);
-    await tmp.rename(_path(fileName));
+    await tmp.rename(target);
   }
 
   Future<void> delete(String fileName) async {
@@ -125,6 +136,8 @@ class ProfileStore {
   }
 
   Future<String> rename(String fileName, String newName) async {
+    final base = sanitizeName(newName);
+    if ('$base.yaml' == fileName) return fileName;
     final target = await _freeFileName(newName);
     if (target != fileName) {
       await File(_path(fileName)).rename(_path(target));
@@ -164,7 +177,7 @@ class ProfileStore {
       if (await f.exists()) await f.delete();
       return;
     }
-    final tmp = File('$target.tmp');
+    final tmp = _tempFile(target);
     await tmp.writeAsString(jsonEncode(meta), flush: true);
     await tmp.rename(target);
   }

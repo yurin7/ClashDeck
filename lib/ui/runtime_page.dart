@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../runtime/runtime_controller.dart';
 import '../state/editor_state.dart';
 import 'motion.dart';
+import 'startup_issues_dialog.dart';
 import 'theme.dart';
 import 'widgets.dart';
 import 'widgets/delay_badge.dart';
@@ -42,20 +43,22 @@ class _RuntimePageState extends State<RuntimePage> {
         widget.controller ??
         RuntimeController(configProvider: () => widget.state.doc);
     _ownsController = widget.controller == null;
-    _controller.addListener(_sample);
+    _controller.trafficNotifier.addListener(_sample);
     _controller.refreshStatus();
   }
 
   @override
   void dispose() {
-    _controller.removeListener(_sample);
+    _controller.trafficNotifier.removeListener(_sample);
     if (_ownsController) _controller.dispose();
     super.dispose();
   }
 
   void _sample() {
     if (_controller.phase != RuntimePhase.running) return;
-    _history.add(_controller.down.toDouble());
+    final sample = _controller.trafficNotifier.value;
+    if (sample == null) return;
+    _history.add(sample.down.toDouble());
     if (_history.length > _historyLimit) _history.removeAt(0);
     if (mounted) setState(() {});
   }
@@ -197,7 +200,13 @@ class _RuntimePageState extends State<RuntimePage> {
           const SizedBox(height: Insets.lg),
           StartStopButton(
             phase: phase,
-            onStart: _controller.start,
+            onStart: () async {
+              if (await _controller.start()) return;
+              final report = _controller.startupReport;
+              if (report == null || !mounted) return;
+              final force = await showStartupIssuesDialog(context, report);
+              if (force) await _controller.start(force: true);
+            },
             onStop: _controller.stop,
           ),
         ],
@@ -288,6 +297,7 @@ class _RuntimePageState extends State<RuntimePage> {
 
   Widget _groupsCard() {
     final scheme = Theme.of(context).colorScheme;
+    final profile = widget.state.profile;
     final groups =
         _controller.members.entries
             .where((entry) => entry.value.isNotEmpty)
@@ -303,32 +313,53 @@ class _RuntimePageState extends State<RuntimePage> {
           : Column(
               children: [
                 for (final group in groups)
-                  AppInkWell(
-                    onTap: () => _pickNode(group.key, group.value),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: Insets.lg,
-                        vertical: Insets.md,
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(Icons.tune, size: 18, color: scheme.primary),
-                          const SizedBox(width: Insets.md),
-                          Expanded(child: Text(group.key)),
-                          Pill(
-                            label: _controller.selected[group.key] ?? '—',
-                            color: scheme.primary,
-                            dense: true,
+                  Builder(
+                    builder: (context) {
+                      final entry = profile.group(group.key);
+                      final selectable =
+                          group.key == 'GLOBAL' ||
+                          entry == null ||
+                          entry.type == 'select';
+                      return AppInkWell(
+                        onTap: selectable
+                            ? () => _pickNode(group.key, group.value)
+                            : () => _toast(
+                                '「${group.key}」为${entry.typeLabel}组，不支持手动切换',
+                              ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: Insets.lg,
+                            vertical: Insets.md,
                           ),
-                          const SizedBox(width: Insets.xs),
-                          Icon(
-                            Icons.chevron_right,
-                            size: 18,
-                            color: scheme.outline,
+                          child: Row(
+                            children: [
+                              Icon(Icons.tune, size: 18, color: scheme.primary),
+                              const SizedBox(width: Insets.md),
+                              Expanded(
+                                child: Text(
+                                  selectable
+                                      ? group.key
+                                      : '${group.key}（${entry.typeLabel}）',
+                                ),
+                              ),
+                              Pill(
+                                label: _controller.selected[group.key] ?? '—',
+                                color: scheme.primary,
+                                dense: true,
+                              ),
+                              if (selectable) ...[
+                                const SizedBox(width: Insets.xs),
+                                Icon(
+                                  Icons.chevron_right,
+                                  size: 18,
+                                  color: scheme.outline,
+                                ),
+                              ],
+                            ],
                           ),
-                        ],
-                      ),
-                    ),
+                        ),
+                      );
+                    },
                   ),
               ],
             ),
@@ -340,9 +371,13 @@ class _RuntimePageState extends State<RuntimePage> {
       context,
       title: '切换到…',
       subtitle: group,
-      body: (ctx) => ListView(
-        padding: const EdgeInsets.symmetric(horizontal: Insets.lg),
-        children: [for (final node in nodes) _delayTile(node)],
+      body: (ctx) => ListenableBuilder(
+        listenable: _controller,
+        builder: (_, _) => ListView.builder(
+          padding: const EdgeInsets.symmetric(horizontal: Insets.lg),
+          itemCount: nodes.length,
+          itemBuilder: (_, index) => _delayTile(nodes[index]),
+        ),
       ),
     );
     if (picked == null) return;

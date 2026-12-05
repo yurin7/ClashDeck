@@ -192,7 +192,11 @@ class WindowsConnectionMonitor extends ChangeNotifier {
     if (_visible == visible) return;
     _visible = visible;
     _timer?.cancel();
-    unawaited(_poll());
+    if (visible) {
+      unawaited(_poll());
+    } else if (running && _request == null) {
+      _timer = Timer(const Duration(seconds: 3), _poll);
+    }
   }
 
   Future<void> _poll() async {

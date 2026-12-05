@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../runtime/runtime_controller.dart';
+import 'desktop_controls.dart';
 import 'dropdown.dart';
 import 'motion.dart';
 import 'overview_page.dart' show rateParts;
@@ -145,7 +146,7 @@ class _DesktopTrafficChartState extends State<DesktopTrafficChart> {
     final upper = 1 << (peak - 1).bitLength;
     final ticks = mono(10, color: colors.onSurfaceVariant);
 
-    return AppCard(
+    return DesktopPanel(
       padding: const EdgeInsets.all(Insets.lg),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -157,7 +158,7 @@ class _DesktopTrafficChartState extends State<DesktopTrafficChart> {
                   '实时流量',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: display(16, weight: 650),
+                  style: display(17, weight: 650),
                 ),
               ),
               AnimatedSwitcher(
@@ -232,7 +233,7 @@ class _DesktopTrafficChartState extends State<DesktopTrafficChart> {
               ),
             ],
           ),
-          const SizedBox(height: Insets.lg),
+          const SizedBox(height: Insets.md),
           Row(
             children: [
               SizedBox(
@@ -349,6 +350,15 @@ String _timeOf(DateTime sample) {
 String _rateLabel(int bytes) {
   final rate = rateParts(bytes);
   return '${rate.value} ${rate.unit}';
+}
+
+String desktopBytes(int bytes) {
+  const gibibyte = 1024 * 1024 * 1024;
+  if (bytes >= gibibyte) {
+    return '${(bytes / gibibyte).toStringAsFixed(2)} GB';
+  }
+  final parts = rateParts(bytes);
+  return '${parts.value} ${parts.unit.replaceFirst('/s', '')}';
 }
 
 class _TrafficRate extends StatelessWidget {

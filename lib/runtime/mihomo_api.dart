@@ -44,18 +44,23 @@ class MihomoApi {
     String path, {
     Map<String, String>? query,
     Object? body,
+    Duration? requestTimeout,
   }) async {
+    final effectiveTimeout = requestTimeout ?? timeout;
     final req = await _client
         .openUrl(method, _uri(path, query))
-        .timeout(timeout);
+        .timeout(effectiveTimeout);
     _headers.forEach(req.headers.set);
     if (body != null) {
       final bytes = utf8.encode(jsonEncode(body));
       req.headers.contentLength = bytes.length;
       req.add(bytes);
     }
-    final res = await req.close().timeout(timeout);
-    final text = await res.transform(utf8.decoder).join().timeout(timeout);
+    final res = await req.close().timeout(effectiveTimeout);
+    final text = await res
+        .transform(utf8.decoder)
+        .join()
+        .timeout(effectiveTimeout);
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw MihomoApiException(
         res.statusCode,
@@ -162,10 +167,13 @@ class MihomoApi {
     String url = 'https://www.gstatic.com/generate_204',
     int? timeoutMs,
   }) async {
+    final effectiveMs = timeoutMs ?? 5000;
+    final wait = Duration(milliseconds: effectiveMs + 3000);
     final res = await _send(
       'GET',
       '/proxies/${Uri.encodeComponent(name)}/delay',
-      query: {'url': url, 'timeout': '${timeoutMs ?? 5000}'},
+      query: {'url': url, 'timeout': '$effectiveMs'},
+      requestTimeout: wait > timeout ? wait : timeout,
     );
     if (res is Map) {
       final d = res['delay'];
@@ -216,6 +224,7 @@ class MihomoApi {
     _headers.forEach(req.headers.set);
     final res = await req.close().timeout(timeout);
     if (res.statusCode < 200 || res.statusCode >= 300) {
+      await res.drain<void>().catchError((Object _) {});
       throw MihomoApiException(res.statusCode, res.reasonPhrase);
     }
     yield* res
@@ -227,7 +236,12 @@ class MihomoApi {
   /// 解析 `/traffic` 流：`{up, down}`（单位 B/s）。
   Stream<({int up, int down})> traffic() async* {
     await for (final line in stream('/traffic')) {
-      final decoded = jsonDecode(line);
+      Object? decoded;
+      try {
+        decoded = jsonDecode(line);
+      } on FormatException {
+        continue;
+      }
       if (decoded is Map) {
         final up = decoded['up'];
         final down = decoded['down'];

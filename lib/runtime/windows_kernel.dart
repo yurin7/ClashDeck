@@ -160,14 +160,27 @@ class WindowsKernel {
     final process = _process;
     if (process == null) return;
     try {
-      // 给内核机会撤销 TUN 路由和 DNS 设置，再结束子进程。
-      await _closeTun?.call();
-    } catch (_) {
-      // 控制接口可能已经退出，仍需回收子进程。
+      try {
+        // 给内核机会撤销 TUN 路由和 DNS 设置，再结束子进程。
+        await _closeTun?.call();
+      } catch (_) {
+        // 控制接口可能已经退出，仍需回收子进程。
+      }
+      process.kill();
+      try {
+        await process.exitCode.timeout(const Duration(seconds: 4));
+      } on TimeoutException {
+        process.kill(ProcessSignal.sigkill);
+        await process.exitCode
+            .timeout(const Duration(seconds: 2))
+            .catchError((Object _) => -1);
+      }
+    } finally {
+      if (_process == process) {
+        _process = null;
+        _closeTun = null;
+      }
     }
-    process.kill();
-    await process.exitCode.timeout(const Duration(seconds: 4));
-    if (_process == process) _process = null;
   }
 
   Future<void> dispose() async {

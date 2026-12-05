@@ -18,6 +18,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
 
@@ -25,6 +26,10 @@ class MainActivity : FlutterActivity() {
         private const val REQUEST_VPN_PERMISSION = 0x1001
         private const val REQUEST_POST_NOTIFICATIONS = 0x1002
         private const val ICON_SIZE = 96
+    }
+
+    private val appQueryExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "clashdeck-app-query").apply { isDaemon = true }
     }
 
     private var channel: MethodChannel? = null
@@ -67,6 +72,11 @@ class MainActivity : FlutterActivity() {
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
+    override fun onDestroy() {
+        appQueryExecutor.shutdownNow()
+        super.onDestroy()
+    }
+
     private fun handle(method: String, arguments: Any?, result: MethodChannel.Result) {
         when (method) {
             "start" -> requestStart(arguments as? Map<*, *> ?: emptyMap<String, Any>(), result)
@@ -92,18 +102,26 @@ class MainActivity : FlutterActivity() {
                 result.success(null)
             }
             "status" -> {
-                // 快照可能比进程状态新：service 已经 spawn 但引擎还没回报时以快照
-                // 为准展示 running；service 明确报错时把 errorText 一起带回去。
                 val snapshot = RuntimePrefs.kernelState(this)
-                val serviceRunning = snapshot == RuntimePrefs.STATE_RUNNING ||
-                    snapshot == RuntimePrefs.STATE_STARTING
+                val alive = RuntimePrefs.isActive(this)
+                val coreRunning = MihomoCore.isRunning
+                val service = ClashVpnService.instance
+                val effectiveState = when {
+                    coreRunning -> RuntimePrefs.STATE_RUNNING
+                    alive -> snapshot
+                    snapshot == RuntimePrefs.STATE_RUNNING || snapshot == RuntimePrefs.STATE_STARTING ->
+                        RuntimePrefs.STATE_STOPPED
+                    else -> snapshot
+                }
                 result.success(
                     mapOf(
-                        "running" to (MihomoCore.isRunning || serviceRunning),
-                        "pid" to if (MihomoCore.isRunning) MihomoCore.pid else RuntimePrefs.kernelPid(this),
+                        "running" to (coreRunning || (alive && effectiveState == RuntimePrefs.STATE_RUNNING)),
+                        "pid" to if (coreRunning) MihomoCore.pid else if (alive) RuntimePrefs.kernelPid(this) else null,
                         "error" to (ClashVpnService.lastError ?: RuntimePrefs.kernelError(this)),
-                        "kernelState" to snapshot,
-                        "serviceRunning" to serviceRunning,
+                        "kernelState" to effectiveState,
+                        "serviceRunning" to (service != null && alive),
+                        "tunFd" to (service?.currentTunFd ?: 0),
+                        "tunStack" to service?.currentTunStack,
                         "errorText" to RuntimePrefs.kernelError(this),
                         "profileName" to (RuntimePrefs.loadStart(this)?.get("profileName") as? String ?: ""),
                         "globalExit" to (RuntimePrefs.loadStart(this)?.get("globalExit") as? String ?: ""),
@@ -121,7 +139,10 @@ class MainActivity : FlutterActivity() {
                 result.success(null)
             }
 
-            "listApps" -> result.success(listApps())
+            "listApps" -> appQueryExecutor.execute {
+                val apps = runCatching { listApps() }.getOrElse { emptyList() }
+                runOnUiThread { result.success(apps) }
+            }
 
             "listAppIcons" -> listAppIcons(arguments, result)
 
@@ -166,33 +187,37 @@ class MainActivity : FlutterActivity() {
      */
     private fun listAppIcons(arguments: Any?, result: MethodChannel.Result) {
         val packages = (arguments as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-        Thread {
+        appQueryExecutor.execute {
             val pm = packageManager
             val out = HashMap<String, ByteArray>()
             for (pkg in packages) {
                 runCatching {
                     val icon = pm.getApplicationIcon(pkg)
-                    val bitmap = drawableToBitmap(icon)
-                    val stream = ByteArrayOutputStream()
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-                    out[pkg] = stream.toByteArray()
+                    val (bitmap, owned) = drawableToBitmap(icon)
+                    try {
+                        val stream = ByteArrayOutputStream()
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
+                        out[pkg] = stream.toByteArray()
+                    } finally {
+                        if (owned && !bitmap.isRecycled) bitmap.recycle()
+                    }
                 }
             }
             runOnUiThread { result.success(out) }
-        }.apply { isDaemon = true }.start()
+        }
     }
 
-    private fun drawableToBitmap(drawable: Drawable): Bitmap {
+    private fun drawableToBitmap(drawable: Drawable): Pair<Bitmap, Boolean> {
         if (drawable is BitmapDrawable && drawable.bitmap != null) {
             val source = drawable.bitmap
-            if (source.width == ICON_SIZE && source.height == ICON_SIZE) return source
-            return Bitmap.createScaledBitmap(source, ICON_SIZE, ICON_SIZE, true)
+            if (source.width == ICON_SIZE && source.height == ICON_SIZE) return source to false
+            return Bitmap.createScaledBitmap(source, ICON_SIZE, ICON_SIZE, true) to true
         }
         val bitmap = Bitmap.createBitmap(ICON_SIZE, ICON_SIZE, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         drawable.setBounds(0, 0, canvas.width, canvas.height)
         drawable.draw(canvas)
-        return bitmap
+        return bitmap to true
     }
 
     private fun requestStart(arguments: Map<*, *>, result: MethodChannel.Result) {

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../runtime/windows_connections.dart';
+import 'desktop_controls.dart';
 import 'motion.dart';
 import 'overview_page.dart' show rateParts;
 import 'theme.dart';
@@ -50,7 +51,7 @@ class DesktopActivity extends StatelessWidget {
           });
         final peak = ranked.firstOrNull?.rate ?? 0;
         final colors = Theme.of(context).colorScheme;
-        return AppCard(
+        return DesktopPanel(
           padding: const EdgeInsets.all(Insets.lg),
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 254),
@@ -60,7 +61,7 @@ class DesktopActivity extends StatelessWidget {
                 Row(
                   children: [
                     Expanded(
-                      child: Text('流量排行', style: display(16, weight: 650)),
+                      child: Text('进程流量', style: display(17, weight: 650)),
                     ),
                     IconButton(
                       tooltip: '打开连接页',

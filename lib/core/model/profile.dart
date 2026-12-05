@@ -107,14 +107,37 @@ class RuleEntry {
 
   bool get noResolve => options.contains('no-resolve');
 
+  /// 按顶层逗号拆分规则字段（忽略圆括号内的逗号，兼容 AND / OR / NOT 复合规则）。
+  static List<String> splitRuleFields(String raw) {
+    final out = <String>[];
+    var depth = 0;
+    var start = 0;
+    for (var i = 0; i < raw.length; i++) {
+      final ch = raw.codeUnitAt(i);
+      if (ch == 40 /* ( */ ) {
+        depth++;
+      } else if (ch == 41 /* ) */ ) {
+        if (depth > 0) depth--;
+      } else if (ch == 44 /* , */ && depth == 0) {
+        out.add(raw.substring(start, i).trim());
+        start = i + 1;
+      }
+    }
+    out.add(raw.substring(start).trim());
+    return out;
+  }
+
   /// MATCH / FINAL 规则只有两段：`MATCH,target`，目标在第 1 段。
-  bool get isTerminal => type == 'MATCH' || type == 'FINAL';
+  bool get isTerminal {
+    final upper = type.toUpperCase();
+    return upper == 'MATCH' || upper == 'FINAL';
+  }
 
   /// 目标策略在这条规则的逗号分段里的下标。
   int get targetIndex => isTerminal ? 1 : 2;
 
   static RuleEntry parse(int index, String raw) {
-    final parts = raw.split(',').map((e) => e.trim()).toList();
+    final parts = splitRuleFields(raw);
     if (parts.isEmpty || parts.every((e) => e.isEmpty)) {
       return RuleEntry(
         index: index,
@@ -126,7 +149,8 @@ class RuleEntry {
       );
     }
     final type = parts[0];
-    final terminal = type == 'MATCH' || type == 'FINAL';
+    final upper = type.toUpperCase();
+    final terminal = upper == 'MATCH' || upper == 'FINAL';
     if (terminal) {
       return RuleEntry(
         index: index,
@@ -241,8 +265,8 @@ class Profile {
   String get mode => '${root['mode'] ?? 'rule'}';
   String get name => '${root['name'] ?? ''}';
 
-  Set<String> get proxyNames => proxies.map((e) => e.name).toSet();
-  Set<String> get groupNames => groups.map((e) => e.name).toSet();
+  late final Set<String> proxyNames = proxies.map((e) => e.name).toSet();
+  late final Set<String> groupNames = groups.map((e) => e.name).toSet();
 
   /// 内置策略名，规则里合法引用。
   static const builtinTargets = <String>{
@@ -257,11 +281,11 @@ class Profile {
   /// 代理页固定展示的两张系统策略卡：不进 YAML 建同名组，只读展示。
   static const systemPolicyTargets = <String>['DIRECT', 'REJECT'];
 
-  Map<String, ProxyEntry> get proxyByName => {
+  late final Map<String, ProxyEntry> proxyByName = {
     for (final p in proxies) p.name: p,
   };
 
-  Map<String, GroupEntry> get groupByName => {
+  late final Map<String, GroupEntry> groupByName = {
     for (final g in groups) g.name: g,
   };
 

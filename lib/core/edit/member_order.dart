@@ -46,16 +46,17 @@ String? defaultGroupSelection(
   List<String> proxyOrder = const <String>[],
   String? saved,
 }) {
-  if (saved != null && saved.isNotEmpty && members.contains(saved)) {
+  final memberSet = members.toSet();
+  if (saved != null && saved.isNotEmpty && memberSet.contains(saved)) {
     return saved;
   }
   for (final proxy in proxyOrder) {
-    if (members.contains(proxy)) return proxy;
+    if (memberSet.contains(proxy)) return proxy;
   }
   for (final member in members) {
     if (!Profile.builtinTargets.contains(member)) return member;
   }
-  if (members.contains('DIRECT')) return 'DIRECT';
-  if (members.contains('REJECT')) return 'REJECT';
+  if (memberSet.contains('DIRECT')) return 'DIRECT';
+  if (memberSet.contains('REJECT')) return 'REJECT';
   return members.isEmpty ? null : members.first;
 }

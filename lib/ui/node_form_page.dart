@@ -49,7 +49,9 @@ class _NodeFormPageState extends State<NodeFormPage> {
   @override
   void initState() {
     super.initState();
-    _values = Map<String, Object?>.from(widget.initial ?? const {});
+    _values = widget.initial == null
+        ? <String, Object?>{}
+        : _deepCopyMap(widget.initial!);
     final rawType = _values['type'];
     _type = rawType is String && proxySchemaFor(rawType) != null
         ? rawType
@@ -57,6 +59,44 @@ class _NodeFormPageState extends State<NodeFormPage> {
     _values['type'] = _type;
     if (widget.initial == null) {
       _values.putIfAbsent('port', () => 443);
+    }
+  }
+
+  static Map<String, Object?> _deepCopyMap(Map<Object?, Object?> source) => {
+    for (final entry in source.entries)
+      if (entry.key != null) '${entry.key}': _deepCopyValue(entry.value),
+  };
+
+  static Object? _deepCopyValue(Object? value) {
+    if (value is Map) return _deepCopyMap(value);
+    if (value is List) return [for (final item in value) _deepCopyValue(item)];
+    return value;
+  }
+
+  static void _disposeLater(TextEditingController? controller) {
+    if (controller == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
+  }
+
+  void _pruneDetachedControllers(ProxySchema nextSchema) {
+    final validRootKeys = <String>{
+      ..._values.keys,
+      for (final f in nextSchema.fields) f.key,
+      for (final m in nextSchema.nested) m.key,
+    };
+    final removed = <String>[];
+    for (final cacheKey in _ctrls.keys) {
+      if (cacheKey.startsWith('extra.')) {
+        final extraKey = cacheKey.substring('extra.'.length);
+        if (!_values.containsKey(extraKey)) removed.add(cacheKey);
+        continue;
+      }
+      final dot = cacheKey.indexOf('.');
+      final rootKey = dot == -1 ? cacheKey : cacheKey.substring(0, dot);
+      if (!validRootKeys.contains(rootKey)) removed.add(cacheKey);
+    }
+    for (final k in removed) {
+      _disposeLater(_ctrls.remove(k));
     }
   }
 
@@ -325,6 +365,10 @@ class _NodeFormPageState extends State<NodeFormPage> {
                 _values['type'] = t;
                 // 旧协议专有的键不能带进新协议的表单
                 pruneValuesToSchema(t, _values);
+                final nextSchema = proxySchemaFor(t);
+                if (nextSchema != null) {
+                  _pruneDetachedControllers(nextSchema);
+                }
                 _error = null;
               });
             },
@@ -552,7 +596,7 @@ class _NodeFormPageState extends State<NodeFormPage> {
               tooltip: '删除字段 $k',
               onPressed: () => setState(() {
                 _values.remove(k);
-                _ctrls.remove('extra.$k')?.dispose();
+                _disposeLater(_ctrls.remove('extra.$k'));
               }),
               icon: const Icon(Icons.close),
             ),
@@ -607,7 +651,7 @@ class _NodeFormPageState extends State<NodeFormPage> {
     if (result == null) return;
     setState(() {
       _values[result.key] = result.value;
-      _ctrls.remove('extra.${result.key}');
+      _disposeLater(_ctrls.remove('extra.${result.key}'));
     });
   }
 

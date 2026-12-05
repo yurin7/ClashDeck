@@ -55,7 +55,6 @@ class PulsePage extends StatefulWidget {
     this.onLatencyCached,
     this.speedTest,
     this.onClose,
-    this.desktopLayout,
   });
 
   final String appVersion;
@@ -77,9 +76,6 @@ class PulsePage extends StatefulWidget {
 
   /// 抽屉右上角 ×：由 AppShell 负责收起。
   final VoidCallback? onClose;
-
-  final Widget Function(Widget speed, Widget updates, Widget runtime)?
-  desktopLayout;
 
   @override
   State<PulsePage> createState() => _PulsePageState();
@@ -149,6 +145,11 @@ class _PulsePageState extends State<PulsePage> with TickerProviderStateMixin {
       _allNodes = widget.profile.proxies.map((p) => p.name).toList();
       if (!_allNodes.contains(_node)) _node = _allNodes.firstOrNull;
     }
+    if (widget.runtime != oldWidget.runtime) {
+      oldWidget.runtime?.removeListener(_onRuntimeChanged);
+      widget.runtime?.addListener(_onRuntimeChanged);
+      _startRuntimeTimers();
+    }
   }
 
   /// 内核状态可能在 Pulse 打开后才变化（例如刚点了「启动内核」），
@@ -162,9 +163,7 @@ class _PulsePageState extends State<PulsePage> with TickerProviderStateMixin {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final reduced =
-        widget.desktopLayout != null ||
-        (MediaQuery.maybeDisableAnimationsOf(context) ?? false);
+    final reduced = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (_motionReady && reduced == _reducedMotion) return;
     _motionReady = true;
     _reducedMotion = reduced;
@@ -188,6 +187,8 @@ class _PulsePageState extends State<PulsePage> with TickerProviderStateMixin {
     _uptimeTimer?.cancel();
     _connTimer?.cancel();
     _speedCancel?.cancel();
+    _searchCtrl.dispose();
+    _customUrlCtrl.dispose();
     _float.dispose();
     _backdrop.dispose();
     _enter.dispose();
@@ -243,11 +244,8 @@ class _PulsePageState extends State<PulsePage> with TickerProviderStateMixin {
     ];
   }
 
-  int? _delayOf(String name) {
-    final runtimeDelay = widget.runtime?.delays[name];
-    if (runtimeDelay != null) return runtimeDelay;
-    return widget.prefs.latenciesOf(widget.profileName)[name];
-  }
+  int? _delayOf(String name, Map<String, int?> cachedLatencies) =>
+      widget.runtime?.delays[name] ?? cachedLatencies[name];
 
   bool _approxOf(String name) => widget.runtime?.delayApprox(name) ?? false;
 
@@ -410,13 +408,6 @@ class _PulsePageState extends State<PulsePage> with TickerProviderStateMixin {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.desktopLayout case final layout?) {
-      return layout(
-        _speedCard(context),
-        _updateCard(context),
-        _runtimeCard(context),
-      );
-    }
     final motion = Motion.of(context);
     final disableAnimations =
         MediaQuery.maybeDisableAnimationsOf(context) ?? false;
@@ -554,6 +545,7 @@ class _PulsePageState extends State<PulsePage> with TickerProviderStateMixin {
     final result = _speedResult;
     final progress = _speedProgress;
     final customError = _customUrlError;
+    final cachedLatencies = widget.prefs.latenciesOf(widget.profileName);
     return _GlassCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -594,7 +586,7 @@ class _PulsePageState extends State<PulsePage> with TickerProviderStateMixin {
                   for (final name in nodes)
                     _SpeedNodeChip(
                       name: name,
-                      delay: _delayOf(name),
+                      delay: _delayOf(name, cachedLatencies),
                       approx: _approxOf(name),
                       selected: name == selected,
                       onTap: _speedTesting ? null : () => _selectNode(name),
@@ -1063,9 +1055,8 @@ class _PulseIntro extends StatelessWidget {
   Widget build(BuildContext context) {
     if (reducedMotion) return child;
     final start = (index * 0.12).clamp(0.0, 0.8);
-    final curved = CurvedAnimation(
-      parent: animation,
-      curve: Interval(start, 1, curve: Curves.easeOutCubic),
+    final curved = animation.drive(
+      CurveTween(curve: Interval(start, 1, curve: Curves.easeOutCubic)),
     );
     return AnimatedBuilder(
       animation: curved,

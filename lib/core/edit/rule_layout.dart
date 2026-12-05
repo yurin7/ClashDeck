@@ -1,5 +1,7 @@
+import '../model/profile.dart';
 import '../model/rule_zone.dart';
 import '../yaml/yaml_doc.dart';
+import 'config_ops.dart';
 
 /// 规则段的**文本级**整理与插入。
 ///
@@ -74,7 +76,21 @@ class RuleLayout {
     String rule, {
     bool atZoneEnd = false,
   }) {
-    final next = insertRule(doc.text, rule, atZoneEnd: atZoneEnd);
+    final trimmed = rule.trim();
+    if (trimmed.isEmpty) return doc;
+    // 若配置里已有 rules: 但写法不是块状（如 flow 列表 rules: [MATCH,DIRECT]），
+    // 回退给 YamlEditor（避免文本级插入再追加一个重复的 rules: 键）。
+    if (_RulesBlock.parse(doc.text) == null && doc.has(['rules'])) {
+      final profile = Profile.from(doc);
+      final zone = ruleZoneOf(trimmed);
+      var at = profile.rules.length;
+      if (zone != RuleZone.terminal) {
+        final terminalAt = profile.rules.indexWhere((r) => r.isTerminal);
+        if (terminalAt >= 0) at = terminalAt;
+      }
+      return ConfigOps.addRule(doc, trimmed, at: at);
+    }
+    final next = insertRule(doc.text, trimmed, atZoneEnd: atZoneEnd);
     if (next == doc.text) return doc;
     final parsed = YamlDoc.parse(next);
     return parsed.isValid ? parsed : doc;
@@ -91,7 +107,7 @@ class RuleLayout {
       }
     }
     if (terminals.isEmpty) return false;
-    return terminals.last != block.entries.length - 1;
+    return terminals.first != block.entries.length - 1;
   }
 }
 
@@ -131,7 +147,9 @@ class _RulesBlock {
   int get geoCount => entries.where((e) => e.zone == RuleZone.geo).length;
 
   _RulesBlock insertAt(int index, String line) {
-    final next = [...entries]..insert(index, _RuleEntry(['$indent- $line']));
+    final formatted = _formatRuleScalar(line);
+    final next = [...entries]
+      ..insert(index, _RuleEntry(['$indent- $formatted']));
     return _RulesBlock(
       start: start,
       end: end,
@@ -141,6 +159,24 @@ class _RulesBlock {
       tail: tail,
       indent: indent,
     );
+  }
+
+  static String _formatRuleScalar(String line) {
+    final needsQuote =
+        line.contains('#') ||
+        line.contains(': ') ||
+        line.startsWith('-') ||
+        line.startsWith('*') ||
+        line.startsWith('&') ||
+        line.startsWith('!') ||
+        line.startsWith('%') ||
+        line.startsWith('@') ||
+        line.startsWith('`') ||
+        line.startsWith('"') ||
+        line.startsWith("'");
+    if (!needsQuote) return line;
+    final escaped = line.replaceAll("'", "''");
+    return "'$escaped'";
   }
 
   /// 生成重排后的段文本（不含段外内容）。

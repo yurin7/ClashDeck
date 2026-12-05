@@ -11,9 +11,18 @@ import 'package:clashdeck/ui/widgets/start_stop_button.dart';
 class _TestRuntime extends RuntimeController {
   _TestRuntime(EditorState state) : super(configProvider: () => state.doc);
 
+  int _tick = 0;
+
   void reportPhase(RuntimePhase phase) {
     debugSetPhase(phase);
     notifyListeners();
+    if (phase == RuntimePhase.running) {
+      trafficNotifier.value = (
+        at: DateTime.fromMillisecondsSinceEpoch(++_tick),
+        up: 0,
+        down: 0,
+      );
+    }
   }
 }
 

@@ -39,43 +39,57 @@ Future<DesktopCommand?> showDesktopCommands(
 }
 
 class DesktopCommandLauncher extends StatelessWidget {
-  const DesktopCommandLauncher({super.key, this.onTap});
+  const DesktopCommandLauncher({super.key, this.onTap, this.compact = false});
 
   final VoidCallback? onTap;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final radius = BorderRadius.circular(Radiuses.sm);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: colors.surfaceContainerHigh.withValues(alpha: 0.5),
-        border: Border.all(color: colors.outlineVariant),
-        borderRadius: radius,
-      ),
-      child: AppInkWell(
-        borderRadius: radius,
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: Insets.sm + 2,
-            vertical: Insets.md,
-          ),
-          child: Row(
-            children: [
-              Icon(Icons.bolt_outlined, size: 17, color: colors.primary),
-              const SizedBox(width: Insets.xs),
-              Expanded(
+    return Tooltip(
+      message: '命令面板 · Ctrl+K',
+      child: OutlinedButton(
+        onPressed: onTap,
+        style: OutlinedButton.styleFrom(
+          backgroundColor: colors.surfaceContainer,
+          minimumSize: const Size(0, 37),
+          padding: EdgeInsets.symmetric(horizontal: compact ? 0 : 9),
+        ),
+        child: Row(
+          mainAxisAlignment: compact
+              ? MainAxisAlignment.center
+              : MainAxisAlignment.start,
+          children: [
+            Icon(Icons.search, size: 17, color: colors.primary),
+            if (!compact) ...[
+              const SizedBox(width: 6),
+              const Expanded(
                 child: Text(
-                  '快速操作',
-                  style: Theme.of(context).textTheme.labelMedium,
+                  '命令面板',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12),
                 ),
               ),
-              Text('Ctrl+K', style: mono(9, color: colors.onSurfaceVariant)),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  border: Border.all(color: colors.outlineVariant),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                    vertical: 1,
+                  ),
+                  child: Text(
+                    'Ctrl+K',
+                    style: mono(9.5, color: colors.onSurfaceVariant),
+                  ),
+                ),
+              ),
             ],
-          ),
+          ],
         ),
       ),
     );

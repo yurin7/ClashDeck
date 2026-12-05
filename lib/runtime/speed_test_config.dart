@@ -28,25 +28,36 @@ String buildSpeedTestConfig(YamlDoc doc, {required String nodeName}) {
   if (rawProxies is! List || rawProxies.isEmpty) {
     throw const SpeedTestConfigException('配置里还没有节点');
   }
-  Map<String, Object?>? target;
+  final byName = <String, Map<String, Object?>>{};
   for (final entry in rawProxies) {
     if (entry is! Map) continue;
     final name = entry['name'];
-    if (name is String && name == nodeName) {
-      target = <String, Object?>{
+    if (name is String && name.isNotEmpty) {
+      byName[name] = <String, Object?>{
         for (final e in entry.entries)
           if (e.key is String) e.key as String: e.value,
       };
-      break;
     }
   }
+  final target = byName[nodeName];
   if (target == null) {
     throw SpeedTestConfigException('找不到节点：$nodeName');
+  }
+  // 把目标节点依赖的 dialer-proxy 一并带上（防环），否则链式/前置代理节点无法启动测速内核。
+  final included = <Map<String, Object?>>[];
+  final visited = <String>{};
+  String? current = nodeName;
+  while (current != null && visited.add(current)) {
+    final proxy = byName[current];
+    if (proxy == null) break;
+    included.add(proxy);
+    final dialer = proxy['dialer-proxy'];
+    current = dialer is String && dialer.isNotEmpty ? dialer : null;
   }
   var next = YamlDoc.parse('{}');
   next = ConfigOps.setTop(next, 'mixed-port', RuntimeConfig.proxyPortFor(doc));
   next = ConfigOps.setTop(next, 'log-level', 'silent');
-  next = ConfigOps.setTop(next, 'proxies', [target]);
+  next = ConfigOps.setTop(next, 'proxies', included.reversed.toList());
   next = ConfigOps.setTop(next, 'proxy-groups', [
     <String, Object?>{
       'name': kSpeedProbeGroup,

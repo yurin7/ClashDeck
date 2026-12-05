@@ -8,17 +8,17 @@ import 'package:yaml_edit/yaml_edit.dart';
 ///   因此注释、空行、键顺序、未知字段全部逐字保留；
 /// * 编辑后立即重新解析，语法错误在编辑时就能暴露。
 class YamlDoc {
-  const YamlDoc._(this.text, this.root, this.error);
+  YamlDoc._(this.text, this.root, this.error);
 
   final String text;
   final YamlNode? root;
   final YamlException? error;
 
   factory YamlDoc.parse(String text) {
-    // yaml_edit 会把字符串里的 `/` 转义成 `\/`。Dart 的 yaml 包能解析，
+    // yaml_edit 会把双引号字符串里的 `/` 转义成 `\/`。Dart 的 yaml 包能解析，
     // 但内核用的 Go yaml.v3 会直接 fatal（found unknown escape character），
-    // 所以解析前统一还原——老配置里已经写坏的历史数据也靠这里修。
-    final normalized = text.replaceAll(r'\/', '/');
+    // 所以解析前把双引号标量里的 `\/` 还原（保留单引号、块标量、注释与普通文本）。
+    final normalized = _unescapeDoubleQuotedSlashes(text);
     try {
       final node = loadYamlNode(normalized);
       return YamlDoc._(normalized, node, null);
@@ -27,18 +27,82 @@ class YamlDoc {
     }
   }
 
+  static String _unescapeDoubleQuotedSlashes(String input) {
+    if (!input.contains(r'\/')) return input;
+    final buf = StringBuffer();
+    var inDouble = false;
+    var inSingle = false;
+    var atLineStart = true;
+    var inComment = false;
+    for (var i = 0; i < input.length; i++) {
+      final ch = input.codeUnitAt(i);
+      if (ch == 10 || ch == 13) {
+        inDouble = false;
+        inSingle = false;
+        inComment = false;
+        atLineStart = true;
+        buf.writeCharCode(ch);
+        continue;
+      }
+      if (inComment) {
+        buf.writeCharCode(ch);
+        continue;
+      }
+      if (inDouble) {
+        if (ch == 92 /* \ */ && i + 1 < input.length) {
+          final next = input.codeUnitAt(i + 1);
+          if (next == 47 /* / */ ) {
+            buf.writeCharCode(47);
+            i++;
+            continue;
+          }
+          // Preserve escaped chars like \\ or \" as-is
+          buf.writeCharCode(ch);
+          buf.writeCharCode(next);
+          i++;
+          continue;
+        }
+        if (ch == 34 /* " */ ) inDouble = false;
+        buf.writeCharCode(ch);
+        continue;
+      }
+      if (inSingle) {
+        if (ch == 39 /* ' */ ) {
+          if (i + 1 < input.length && input.codeUnitAt(i + 1) == 39) {
+            buf.write("''");
+            i++;
+            continue;
+          }
+          inSingle = false;
+        }
+        buf.writeCharCode(ch);
+        continue;
+      }
+      if (ch == 35 /* # */ && (atLineStart || input.codeUnitAt(i - 1) == 32)) {
+        inComment = true;
+      } else if (ch == 34 /* " */ ) {
+        inDouble = true;
+      } else if (ch == 39 /* ' */ ) {
+        inSingle = true;
+      }
+      atLineStart = false;
+      buf.writeCharCode(ch);
+    }
+    return buf.toString();
+  }
+
   static YamlDoc empty() => YamlDoc.parse('');
 
   bool get isValid => error == null && root is YamlMap;
 
   YamlMap? get rootMap => root is YamlMap ? root as YamlMap : null;
 
-  /// 根节点的纯 Dart 视图（保持键顺序）。
-  Map<String, Object?> get plainRoot {
+  /// 根节点的纯 Dart 视图（保持键顺序，按需解析后缓存）。
+  late final Map<String, Object?> plainRoot = () {
     final m = rootMap;
     if (m == null) return <String, Object?>{};
     return toPlainMap(m);
-  }
+  }();
 
   YamlNode? nodeAt(List<Object?> path) {
     YamlNode? cur = root;
@@ -72,8 +136,10 @@ class YamlDoc {
     // 还能解析，但内核用的 Go yaml.v3 会直接 fatal（found unknown escape character）。
     // `\/` 与 `/` 语义完全一致，落盘前统一还原成 `/`。
     final next = YamlDoc.parse(editor.toString());
-    if (next.error != null) {
-      throw ConfigEditException('编辑产生了非法 YAML：${next.error!.message}');
+    if (!next.isValid) {
+      throw ConfigEditException(
+        '编辑产生了非法 YAML：${next.error?.message ?? '根节点必须是映射'}',
+      );
     }
     return next;
   }

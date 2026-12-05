@@ -17,6 +17,10 @@ import 'config_ops.dart';
 String normalizeRuleSetUrl(String url) {
   var text = url.trim();
   if (text.isEmpty) return '';
+  final q = text.indexOf('?');
+  if (q >= 0) text = text.substring(0, q);
+  final hash = text.indexOf('#');
+  if (hash >= 0) text = text.substring(0, hash);
   // 去掉分支版本后缀：`...txt@master` / `...txt@release`。
   final at = text.lastIndexOf('@');
   if (at > 0) {
@@ -25,19 +29,15 @@ String normalizeRuleSetUrl(String url) {
       text = text.substring(0, at);
     }
   }
-  final q = text.indexOf('?');
-  if (q >= 0) text = text.substring(0, q);
-  final hash = text.indexOf('#');
-  if (hash >= 0) text = text.substring(0, hash);
   while (text.endsWith('/')) {
     text = text.substring(0, text.length - 1);
   }
   return text;
 }
 
-/// 归一化显示名：小写、只留字母数字，避免标点/空格造成假的不相等。
+/// 归一化显示名：小写、去掉空白与标点，保留中文和字母数字。
 String normalizeDisplayName(String name) =>
-    name.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+    name.toLowerCase().replaceAll(RegExp(r'[\s_\-.,:;!?/\\()\[\]{}]+'), '');
 
 /// Levenshtein 编辑距离（只用于「看起来像同一个」的提示，不追求性能）。
 int nameEditDistance(String a, String b) {
@@ -134,16 +134,13 @@ class ImportPlan {
   ];
 }
 
-/// GEOSITE code 的合法形状：内核只认小写字母、数字和短横线。
-final RegExp _geositeCodePattern = RegExp(r'^[a-z0-9-]+$');
-
 /// 精选词库里还有 `category-ai-!cn` 这种带感叹号的分类名，
-/// 它们写进规则行是安全的，不能按上面的严格形状拦掉。
+/// 它们写进规则行是安全的，不能拦掉。
 final RegExp _geositeSafePattern = RegExp(r'^[a-z0-9!-]+$');
 
 /// 能不能直接写进 `GEOSITE,<code>`；用户手输的 code 先过这一关。
 bool isValidGeositeCode(String code) =>
-    _geositeCodePattern.hasMatch(code.trim());
+    _geositeSafePattern.hasMatch(code.trim());
 
 /// 能不能安全地拼进规则行：只拦会破坏 `GEOSITE,<code>,<target>` 的字符。
 bool _isSafeGeositeCode(String code) => _geositeSafePattern.hasMatch(code);

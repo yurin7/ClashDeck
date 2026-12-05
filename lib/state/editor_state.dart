@@ -56,12 +56,31 @@ class EditorState extends ChangeNotifier {
   final List<YamlDoc> _undo = [];
   final List<YamlDoc> _redo = [];
 
+  Profile? _cachedProfile;
+  ValidationReport? _cachedReport;
+  bool _disposed = false;
+
+  bool get isDisposed => _disposed;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
   /// 最近一次操作失败的原因（UI 用 SnackBar 展示）。
   String? lastError;
 
   YamlDoc get doc => _doc;
-  Profile get profile => Profile.from(_doc);
-  ValidationReport get report => ConfigValidator.validate(_doc);
+  Profile get profile => _cachedProfile ??= Profile.from(_doc);
+  ValidationReport get report =>
+      _cachedReport ??= ConfigValidator.validate(_doc);
+
+  void _setDoc(YamlDoc next) {
+    _doc = next;
+    _cachedProfile = null;
+    _cachedReport = null;
+  }
 
   bool get isValidYaml => _doc.isValid;
   bool get dirty => _doc.text != _savedText;
@@ -83,11 +102,11 @@ class EditorState extends ChangeNotifier {
       notifyListeners();
       return false;
     }
-    if (identical(next.text, _doc.text)) return true; // 空操作
+    if (next.text == _doc.text) return true; // 空操作
     _undo.add(_doc);
     if (_undo.length > historyLimit) _undo.removeAt(0);
     _redo.clear();
-    _doc = next;
+    _setDoc(next);
     notifyListeners();
     return true;
   }
@@ -98,15 +117,16 @@ class EditorState extends ChangeNotifier {
     _undo.add(_doc);
     if (_undo.length > historyLimit) _undo.removeAt(0);
     _redo.clear();
-    _doc = YamlDoc.parse(text);
-    if (asSaved) _savedText = text;
+    lastError = null;
+    _setDoc(YamlDoc.parse(text));
+    if (asSaved) _savedText = _doc.text;
     notifyListeners();
   }
 
   void undo() {
     if (_undo.isEmpty) return;
     _redo.add(_doc);
-    _doc = _undo.removeLast();
+    _setDoc(_undo.removeLast());
     lastError = null;
     notifyListeners();
   }
@@ -114,7 +134,7 @@ class EditorState extends ChangeNotifier {
   void redo() {
     if (_redo.isEmpty) return;
     _undo.add(_doc);
-    _doc = _redo.removeLast();
+    _setDoc(_redo.removeLast());
     lastError = null;
     notifyListeners();
   }
@@ -131,9 +151,10 @@ class EditorState extends ChangeNotifier {
 
   /// 首次保存：给定名字，在仓库里建文件。
   Future<void> saveAs(ProfileStore store, String displayName) async {
-    final stored = await store.create(displayName, _doc.text);
+    final text = _doc.text;
+    final stored = await store.create(displayName, text);
     fileName = stored.fileName;
-    _savedText = _doc.text;
+    _savedText = text;
     notifyListeners();
   }
 

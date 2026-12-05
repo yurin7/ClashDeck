@@ -29,9 +29,10 @@ Map<String, String> groupSelectionSnapshot(
   final proxyOrder = [for (final proxy in profile.proxies) proxy.name];
   return <String, String>{
     for (final group in profile.groups)
-      if (selectedInGroup(saved, group, proxyOrder: proxyOrder)
-          case final String name)
-        group.name: name,
+      if (group.type == 'select')
+        if (selectedInGroup(saved, group, proxyOrder: proxyOrder)
+            case final String name)
+          group.name: name,
   };
 }
 

@@ -37,8 +37,14 @@ String ruleTypeOf(String raw) {
   final line = raw.split('#').first.trim();
   final comma = line.indexOf(',');
   final head = comma < 0 ? line : line.substring(0, comma);
-  // 传进来的可能是 YAML 列表项原文（`- GEOSITE,openai,PROXY`），去掉前导短横。
-  final bare = head.trim().replaceFirst(RegExp(r'^-\s*'), '');
+  // 传进来的可能是 YAML 列表项原文（`- 'GEOSITE,openai,PROXY'`），去掉前导短横与包裹引号。
+  var bare = head.trim().replaceFirst(RegExp(r'^-\s*'), '').trim();
+  if (bare.startsWith("'") || bare.startsWith('"')) {
+    bare = bare.substring(1).trim();
+  }
+  if (bare.endsWith("'") || bare.endsWith('"')) {
+    bare = bare.substring(0, bare.length - 1).trim();
+  }
   return bare.toUpperCase();
 }
 

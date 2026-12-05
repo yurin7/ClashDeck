@@ -56,23 +56,48 @@ Java_dev_clashdeck_NativeSpawn_spawn(JNIEnv *env, jobject thiz, jstring jbinary,
         (*env)->ReleaseStringUTFChars(env, jbinary, binary);
         return -ENOMEM;
     }
+    jstring *items = (jstring *) calloc((size_t) argc, sizeof(jstring));
+    if (items == NULL) {
+        free(argv);
+        (*env)->ReleaseStringUTFChars(env, jbinary, binary);
+        return -ENOMEM;
+    }
+    int allocError = 0;
     for (jsize i = 0; i < argc; i++) {
         jstring item = (jstring) (*env)->GetObjectArrayElement(env, jargv, i);
-        argv[i] = item == NULL ? (char *) "" : (char *) (*env)->GetStringUTFChars(env, item, NULL);
+        items[i] = item;
+        if (item == NULL) {
+            argv[i] = (char *) "";
+        } else {
+            const char *chars = (*env)->GetStringUTFChars(env, item, NULL);
+            if (chars == NULL) {
+                allocError = -ENOMEM;
+                break;
+            }
+            argv[i] = (char *) chars;
+        }
     }
     argv[argc] = NULL;
 
-    const char *logPath = jlogPath == NULL ? NULL : (*env)->GetStringUTFChars(env, jlogPath, NULL);
-    const char *workDir = jworkDir == NULL ? NULL : (*env)->GetStringUTFChars(env, jworkDir, NULL);
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        int err = errno;
-        (*env)->ReleaseStringUTFChars(env, jbinary, binary);
-        return -err;
+    const char *logPath = NULL;
+    const char *workDir = NULL;
+    if (allocError == 0 && jlogPath != NULL) {
+        logPath = (*env)->GetStringUTFChars(env, jlogPath, NULL);
+        if (logPath == NULL) allocError = -ENOMEM;
+    }
+    if (allocError == 0 && jworkDir != NULL) {
+        workDir = (*env)->GetStringUTFChars(env, jworkDir, NULL);
+        if (workDir == NULL) allocError = -ENOMEM;
     }
 
-    if (pid == 0) {
+    pid_t pid = -1;
+    int forkErr = 0;
+    if (allocError == 0) {
+        pid = fork();
+        if (pid < 0) forkErr = errno;
+    }
+
+    if (allocError == 0 && pid == 0) {
         /* ---------- 子进程：只做 async-signal-safe 的事 ---------- */
         if (workDir != NULL) {
             (void) chdir(workDir);
@@ -87,18 +112,23 @@ Java_dev_clashdeck_NativeSpawn_spawn(JNIEnv *env, jobject thiz, jstring jbinary,
         _exit(127);
     }
 
-    /* ---------- 父进程 ---------- */
+    /* ---------- 父进程（成功或出错都统一释放 JNI 字符串与局部引用） ---------- */
     (*env)->ReleaseStringUTFChars(env, jbinary, binary);
     for (jsize i = 0; i < argc; i++) {
-        jstring item = (jstring) (*env)->GetObjectArrayElement(env, jargv, i);
-        if (item != NULL) {
-            (*env)->ReleaseStringUTFChars(env, item, argv[i]);
+        if (items[i] != NULL) {
+            if (argv[i] != NULL) {
+                (*env)->ReleaseStringUTFChars(env, items[i], argv[i]);
+            }
+            (*env)->DeleteLocalRef(env, items[i]);
         }
     }
+    free(items);
     free(argv);
     if (logPath != NULL) (*env)->ReleaseStringUTFChars(env, jlogPath, logPath);
     if (workDir != NULL) (*env)->ReleaseStringUTFChars(env, jworkDir, workDir);
 
+    if (allocError != 0) return allocError;
+    if (pid < 0) return -forkErr;
     return (jint) pid;
 }
 

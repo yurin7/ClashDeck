@@ -585,7 +585,7 @@ class _ChainLink extends StatelessWidget {
     if (!context.mounted) return;
     switch (choice) {
       case 'edit':
-        if (proxy != null) onMenu!(proxy, sourceIndex);
+        if (proxy != null) onOpen(proxy);
       case 'left':
         onMoveLeft?.call();
       case 'right':

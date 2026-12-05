@@ -71,11 +71,26 @@ class ClashActionActivity : Activity() {
     }
 
     private fun requestStop() {
+        if (ClashVpnService.instance == null) {
+            RuntimePrefs.setKernel(this, RuntimePrefs.STATE_STOPPED)
+            runCatching {
+                ClashTileService.refresh(this)
+                ClashWidgetProvider.refresh(this)
+            }
+            finish()
+            return
+        }
         RuntimePrefs.setKernel(this, RuntimePrefs.STATE_STOPPING)
         val stop = Intent(this, ClashVpnService::class.java)
             .setAction(ClashVpnService.ACTION_STOP)
             .putExtra(ClashVpnService.EXTRA_FROM_ACTION, true)
-        startService(stop)
+        runCatching { startService(stop) }.onFailure {
+            RuntimePrefs.setKernel(this, RuntimePrefs.STATE_STOPPED)
+            runCatching {
+                ClashTileService.refresh(this)
+                ClashWidgetProvider.refresh(this)
+            }
+        }
         finish()
     }
 

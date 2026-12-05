@@ -3,15 +3,17 @@ import 'dart:ui' show ImageByteFormat, PointerDeviceKind;
 
 import 'package:clashdeck/data/profile_store.dart';
 import 'package:clashdeck/state/editor_state.dart';
+import 'package:clashdeck/ui/desktop_commands.dart';
 import 'package:clashdeck/ui/desktop_hover.dart';
 import 'package:clashdeck/ui/desktop_profiles.dart';
+import 'package:clashdeck/ui/desktop_theme.dart';
 import 'package:clashdeck/ui/desktop_window.dart';
 import 'package:clashdeck/ui/desktop_workspace.dart';
 import 'package:clashdeck/ui/editor_page.dart';
 import 'package:clashdeck/ui/proxy_board.dart';
 import 'package:clashdeck/ui/raw_yaml_tab.dart';
 import 'package:clashdeck/ui/theme.dart';
-import 'package:clashdeck/ui/widgets.dart';
+import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -156,16 +158,23 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(
       MaterialApp(
-        theme: ClashDeckTheme.dark().copyWith(platform: TargetPlatform.windows),
+        theme: buildDesktopTheme(),
         home: DesktopWorkspace(store: ProfileStore(directory)),
       ),
     );
     await _pumpUntil(tester, () => find.text('实时流量').evaluate().isNotEmpty);
     expect(find.text('下载'), findsOneWidget);
     expect(find.text('上传'), findsOneWidget);
-    expect(find.text('节点测速'), findsOneWidget);
     expect(find.text('备用配置'), findsNothing);
     expect(find.text('我的配置'), findsNothing);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit4);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    await tester.pumpAndSettle();
+    expect(find.text('节点测速'), findsOneWidget);
+    expect(find.text('内核日志'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('desktop-nav-overview')));
+    await tester.pumpAndSettle();
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
@@ -178,31 +187,30 @@ void main() {
     expect(tester.widget<TextField>(search).focusNode?.hasFocus, isTrue);
     await tester.enterText(search, '备用');
     await tester.pumpAndSettle();
-    expect(find.text('桌面演示'), findsNothing);
-    expect(find.text('备用配置'), findsOneWidget);
+    expect(find.byKey(const ValueKey('桌面演示.yaml')), findsNothing);
+    expect(find.byKey(const ValueKey('备用配置.yaml')), findsOneWidget);
     await tester.tap(find.byTooltip('清除搜索'));
     await tester.pumpAndSettle();
-    final originalCard = find.ancestor(
-      of: find.text('桌面演示'),
-      matching: find.byType(AppCard),
-    );
-    await tester.tap(
-      find.descendant(of: originalCard, matching: find.byTooltip('编辑配置')),
-    );
+    final originalRow = find.byKey(const ValueKey('桌面演示.yaml'));
+    await tester.tap(originalRow, kind: PointerDeviceKind.mouse);
+    await tester.pump(const Duration(milliseconds: 70));
+    await tester.tap(originalRow, kind: PointerDeviceKind.mouse);
     await _pumpUntil(tester, () => find.text('节点列表').evaluate().isNotEmpty);
     expect(find.text('策略组'), findsOneWidget);
 
     await tester.tap(find.text('YAML'));
     await tester.pumpAndSettle();
-    final source = find.descendant(
-      of: find.byType(RawYamlTab),
-      matching: find.byType(TextField),
-    );
+    final source = find
+        .descendant(
+          of: find.byType(RawYamlTab),
+          matching: find.byType(TextField),
+        )
+        .last;
     final draft = '# 桌面更新\n${active.readAsStringSync()}';
     await tester.enterText(source, draft);
     await tester.pump();
 
-    await tester.tap(find.widgetWithText(ListTile, '配置'));
+    await tester.tap(find.byKey(const ValueKey('desktop-nav-profiles')));
     await tester.pumpAndSettle();
     expect(find.text('有未保存的改动'), findsOneWidget);
     await tester.tap(find.text('取消'));
@@ -230,11 +238,11 @@ void main() {
     expect(find.text('editor.example.org'), findsOneWidget);
     await tester.tap(find.text('代理与策略组'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(ListTile, '概览'));
+    await tester.tap(find.byKey(const ValueKey('desktop-nav-overview')));
     await _pumpUntil(tester, () => find.text('实时流量').evaluate().isNotEmpty);
     await tester.tap(find.text('切换配置'));
     await tester.pumpAndSettle();
-    final imported = find.descendant(of: library, matching: find.text('备用配置'));
+    final imported = find.byKey(const ValueKey('备用配置.yaml'));
     expect(
       find.descendant(
         of: library,
@@ -243,26 +251,33 @@ void main() {
       findsNWidgets(2),
     );
     await tester.tap(imported);
+    await tester.pump(const Duration(milliseconds: 350));
     final preferences = File('${workspace.path}/app_prefs.json');
-    final create = find.descendant(
-      of: library,
-      matching: find.byType(AccentButton),
+    expect(
+      preferences.existsSync() &&
+          preferences.readAsStringSync().contains('备用配置.yaml'),
+      isFalse,
     );
+    expect(find.byType(EditorPage), findsNothing);
+    await tester.tap(find.text('选用配置'));
     await _pumpUntil(
       tester,
       () =>
-          tester.widget<AccentButton>(create).onPressed != null &&
           preferences.existsSync() &&
-          preferences.readAsStringSync().contains('备用配置.yaml'),
+          preferences.readAsStringSync().contains('备用配置.yaml') &&
+          tester
+                  .widget<DesktopCommandLauncher>(
+                    find.byType(DesktopCommandLauncher),
+                  )
+                  .onTap !=
+              null,
     );
     await tester.pumpAndSettle();
     expect(find.byType(EditorPage), findsNothing);
-    final importedCard = find.ancestor(
-      of: imported,
-      matching: find.byType(AppCard),
-    );
     await tester.tap(
-      find.descendant(of: importedCard, matching: find.byTooltip('配置操作')),
+      imported,
+      buttons: kSecondaryMouseButton,
+      kind: PointerDeviceKind.mouse,
     );
     await tester.pumpAndSettle();
     expect(find.text('重命名'), findsOneWidget);
@@ -282,6 +297,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('暂无内核日志'), findsOneWidget);
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('Windows 鼠标移动时立即拾取节点并加入策略组', (tester) async {

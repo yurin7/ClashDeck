@@ -68,6 +68,16 @@ class RuntimeConfig {
     '119.29.29.29',
   ];
 
+  static const Set<String> _udpHopProtocols = <String>{
+    'hysteria2',
+    'hy2',
+    'hysteria',
+    'tuic',
+    'wireguard',
+    'shadowquic',
+    'masque',
+  };
+
   /// 生成运行配置文本。
   ///
   /// [tunFileDescriptor] > 0 时写入 `tun.file-descriptor`（Android VpnService
@@ -100,6 +110,11 @@ class RuntimeConfig {
         : _set(next, ['mixed-port'], mixedPort);
     next = _setIfAbsent(next, ['log-level'], 'info');
     next = _setIfAbsent(next, ['mode'], 'rule');
+    // 定期保活：防止移动网络 / 运营商 NAT 悄无声息丢弃半开 TCP 隧道导致链式代理卡死。
+    next = _setIfAbsent(next, ['keep-alive-idle'], 60);
+    next = _setIfAbsent(next, ['keep-alive-interval'], 15);
+    // mihomo 默认 ipv6: true；只有显式开启时才允许 v6，避免无 v6 路由的 TUN 丢包。
+    next = _setIfAbsent(next, ['ipv6'], false);
     if (windows) {
       next = _setIfAbsent(next, ['find-process-mode'], 'always');
     }
@@ -108,22 +123,34 @@ class RuntimeConfig {
       // fd 由系统 VpnService 提供：v4 地址由内核从 fake-ip-range 推导（写
       // inet4-address 也没用，见 tunAddressFor 的注释），所以这里不写；v6 地址
       // 内核是认的，得和 VpnService 配的一致。
+      final existing = doc.plainAt(['tun']);
+      final tunOptions = existing is Map
+          ? YamlDoc.toPlainMap(existing)
+          : <String, Object?>{};
       final configuredMtu = doc.plainAt(['tun', 'mtu']);
       final effectiveMtu = configuredMtu is num ? configuredMtu.toInt() : null;
       final ipv6 = doc.plainAt(['ipv6']);
-      final tunOptions = <String, Object?>{
-        'enable': true,
-        'stack': tunStack ?? tunStackFor(doc),
-        'file-descriptor': tunFileDescriptor,
-        'auto-route': false,
-        'auto-detect-interface': false,
-        'dns-hijack': <Object?>['any:53'],
-      };
+      tunOptions
+        ..remove('inet4-address')
+        ..addAll(<String, Object?>{
+          'enable': true,
+          'stack': tunStack ?? tunStackFor(doc),
+          'file-descriptor': tunFileDescriptor,
+          'auto-route': false,
+          'auto-detect-interface': false,
+        })
+        ..putIfAbsent('dns-hijack', () => <Object?>['any:53']);
       if (ipv6 == true) {
         tunOptions['inet6-address'] = <Object?>[tunAddress6];
+      } else {
+        tunOptions.remove('inet6-address');
       }
       // 用户没写 mtu 就交给内核默认值，不要强行塞一个数进去。
-      if (effectiveMtu != null) tunOptions['mtu'] = effectiveMtu;
+      if (effectiveMtu != null) {
+        tunOptions['mtu'] = effectiveMtu;
+      } else {
+        tunOptions.remove('mtu');
+      }
       next = _set(next, ['tun'], tunOptions);
       if (ensureDns) {
         next = _ensureDns(next);
@@ -229,6 +256,19 @@ class RuntimeConfig {
           'name': chainName,
         };
         if (i > 0) proxy['dialer-proxy'] = chain[i - 1];
+        // 下一跳是 UDP/QUIC 协议时，当前跳必须打开 UDP 转发，否则 dialer-proxy 转发 UDP 必挂。
+        if (i + 1 < members.length) {
+          final nextType = '${byName[members[i + 1]]?['type'] ?? ''}'
+              .trim()
+              .toLowerCase();
+          if (_udpHopProtocols.contains(nextType)) {
+            proxy['udp'] = true;
+          }
+        }
+        // 链式嵌套多路复用（smux）在闲置或重连后极易整链卡死，展开时移除嵌套 smux。
+        if (i > 0 || i + 1 < members.length) {
+          proxy.remove('smux');
+        }
         hidden.add(proxy);
         byName[chainName] = proxy;
         chain.add(chainName);
@@ -260,6 +300,10 @@ class RuntimeConfig {
         'dns',
         'default-nameserver',
       ], _defaultDefaultNameserver);
+      next = _setIfAbsent(next, [
+        'dns',
+        'proxy-server-nameserver',
+      ], _defaultNameserver);
       return next;
     }
     return _set(
@@ -271,6 +315,7 @@ class RuntimeConfig {
         'fake-ip-range': '198.18.0.1/16',
         'nameserver': _defaultNameserver,
         'default-nameserver': _defaultDefaultNameserver,
+        'proxy-server-nameserver': _defaultNameserver,
       },
     );
   }
@@ -282,14 +327,7 @@ class RuntimeConfig {
   static YamlDoc _set(YamlDoc doc, List<Object?> path, Object? value) {
     final current = doc.plainAt(path);
     if (_deepEquals(current, value)) return doc;
-    if (path.length > 1 && doc.plainAt([path.first]) is! Map) {
-      return ConfigOps.setAt(
-        doc,
-        [path.first],
-        <String, Object?>{'${path[1]}': value},
-      );
-    }
-    return ConfigOps.setAt(doc, path, value);
+    return ConfigOps.setAtOrCreate(doc, path, value);
   }
 
   /// 路径不存在时才写。

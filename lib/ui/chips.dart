@@ -190,7 +190,7 @@ class _ChipShellState extends State<ChipShell>
       scale: Tween<double>(
         begin: 0.98,
         end: 1,
-      ).animate(CurvedAnimation(parent: _pulse, curve: motion.enter)),
+      ).animate(_pulse.drive(CurveTween(curve: motion.enter))),
       child: Padding(
         padding: widget.margin,
         child: AnimatedContainer(

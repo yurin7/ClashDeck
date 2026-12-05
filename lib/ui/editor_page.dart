@@ -34,6 +34,7 @@ class EditorPage extends StatefulWidget {
     this.isActiveProfile = true,
     this.onSaved,
     this.embedded = false,
+    this.onDesktopBack,
   });
 
   final ProfileStore store;
@@ -60,6 +61,7 @@ class EditorPage extends StatefulWidget {
 
   /// Windows 工作区内的编辑器，由外壳负责切换配置。
   final bool embedded;
+  final VoidCallback? onDesktopBack;
 
   @override
   State<EditorPage> createState() => EditorPageState();
@@ -70,13 +72,24 @@ class EditorPageState extends State<EditorPage> {
   String? _loadError;
   bool _saving = false;
   bool _confirmingLeave = false;
+  String? _savedDisplayName;
+  VoidCallback? _flushRawYaml;
+  final _desktopSearch = List.generate(3, (_) => FocusNode());
+  TabController? _desktopTabs;
 
   bool get saving => _saving;
+
+  void focusDesktopSearch() {
+    if (_desktopTabs case final tabs?) {
+      _desktopSearch[tabs.index].requestFocus();
+    }
+  }
 
   /// 组 → 上次选中的节点；来自当前配置 sidecar 的 `app.groupNodes`。
   Map<String, String> _groupSelection = const <String, String>{};
 
-  String get _title => widget.displayName ?? widget.fileName;
+  String get _fileName => _state?.fileName ?? widget.fileName;
+  String get _title => _savedDisplayName ?? widget.displayName ?? _fileName;
 
   @override
   void initState() {
@@ -90,10 +103,19 @@ class EditorPageState extends State<EditorPage> {
     _loadGroupSelection();
   }
 
+  @override
+  void dispose() {
+    for (final focus in _desktopSearch) {
+      focus.dispose();
+    }
+    _state?.dispose();
+    super.dispose();
+  }
+
   /// 读 sidecar 里记住的组内选择；读不到就留空，UI 会回落到组内第一个成员。
   Future<void> _loadGroupSelection() async {
     try {
-      final meta = await widget.store.readMeta(widget.fileName);
+      final meta = await widget.store.readMeta(_fileName);
       final nodes = groupNodesOf(meta);
       if (!mounted || nodes.isEmpty) return;
       setState(() => _groupSelection = nodes);
@@ -106,11 +128,8 @@ class EditorPageState extends State<EditorPage> {
   Future<void> _rememberGroupSelection(String group, String node) async {
     setState(() => _groupSelection = {..._groupSelection, group: node});
     try {
-      final meta = await widget.store.readMeta(widget.fileName);
-      await widget.store.writeMeta(
-        widget.fileName,
-        withGroupNode(meta, group, node),
-      );
+      final meta = await widget.store.readMeta(_fileName);
+      await widget.store.writeMeta(_fileName, withGroupNode(meta, group, node));
     } catch (_) {
       // 记不上不影响这次点击，下次点击会再试。
     }
@@ -143,6 +162,7 @@ class EditorPageState extends State<EditorPage> {
   }
 
   Future<void> _save() async {
+    _flushRawYaml?.call();
     final state = _state;
     if (state == null || _saving) return;
     setState(() => _saving = true);
@@ -184,6 +204,7 @@ class EditorPageState extends State<EditorPage> {
 
   Future<bool> confirmLeave() async {
     if (_saving || _confirmingLeave) return false;
+    _flushRawYaml?.call();
     final state = _state;
     if (state == null || !state.dirty) return true;
     _confirmingLeave = true;
@@ -244,6 +265,7 @@ class EditorPageState extends State<EditorPage> {
   }
 
   Future<void> _saveAs() async {
+    _flushRawYaml?.call();
     final state = _state;
     if (state == null) return;
     final name = await showAppDialog<String>(
@@ -258,8 +280,12 @@ class EditorPageState extends State<EditorPage> {
         await widget.onSaved?.call();
       } else {
         await state.saveAs(widget.store, name);
+        await widget.onSaved?.call();
       }
       if (!mounted) return;
+      if (!widget.embedded) {
+        setState(() => _savedDisplayName = name);
+      }
       showToast(context, '已另存为「$name」');
     } catch (e) {
       if (!mounted) return;
@@ -270,7 +296,7 @@ class EditorPageState extends State<EditorPage> {
   /// 记住订阅地址（写 sidecar meta，不进 YAML）。
   Future<void> _rememberSubscription(String url) async {
     try {
-      await widget.store.setSubscriptionUrl(widget.fileName, url);
+      await widget.store.setSubscriptionUrl(_fileName, url);
     } catch (_) {
       // meta 只是记账，写不进去不影响配置文件本身。
     }
@@ -282,7 +308,7 @@ class EditorPageState extends State<EditorPage> {
     if (state == null) return;
     String? saved;
     try {
-      saved = await widget.store.subscriptionUrl(widget.fileName);
+      saved = await widget.store.subscriptionUrl(_fileName);
     } catch (_) {
       saved = null;
     }
@@ -554,21 +580,40 @@ class EditorPageState extends State<EditorPage> {
         groupSelection: _groupSelection,
         onGroupSelection: _rememberGroupSelection,
         desktop: widget.embedded,
+        searchFocus: widget.embedded ? _desktopSearch[0] : null,
       ),
-      RulesTab(state: state, runtime: widget.runtime),
-      RawYamlTab(state: state, inline: widget.embedded),
+      RulesTab(
+        state: state,
+        runtime: widget.runtime,
+        searchFocus: widget.embedded ? _desktopSearch[1] : null,
+      ),
+      RawYamlTab(
+        state: state,
+        inline: widget.embedded,
+        searchFocus: widget.embedded ? _desktopSearch[2] : null,
+        onRegisterFlush: (cb) => _flushRawYaml = cb,
+      ),
     ],
   );
 
   Widget _buildDesktopEditor(BuildContext context, EditorState state) {
     final canSave = state.dirty && !_saving;
     final tabs = DefaultTabController.of(context);
+    _desktopTabs = tabs;
     final scheme = Theme.of(context).colorScheme;
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.keyS, control: true): () {
-          if (canSave) _save();
+          _flushRawYaml?.call();
+          if (state.dirty && !_saving) _save();
         },
+        const SingleActivator(
+          LogicalKeyboardKey.keyS,
+          control: true,
+          shift: true,
+        ): _saveAs,
+        const SingleActivator(LogicalKeyboardKey.arrowLeft, alt: true):
+            ?widget.onDesktopBack,
         const SingleActivator(LogicalKeyboardKey.digit1, control: true): () =>
             tabs.animateTo(0),
         const SingleActivator(LogicalKeyboardKey.digit2, control: true): () =>
@@ -581,74 +626,88 @@ class EditorPageState extends State<EditorPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 20, 20, 16),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          _title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: display(25, weight: 650),
-                        ),
-                        const SizedBox(height: 5),
-                        Text(
-                          widget.fileName,
-                          overflow: TextOverflow.ellipsis,
-                          style: mono(11, color: scheme.onSurfaceVariant),
-                        ),
-                      ],
-                    ),
-                  ),
-                  if (state.dirty)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 12),
-                      child: Pill(
-                        label: '未保存',
-                        color: scheme.tertiary,
-                        dense: true,
+            ColoredBox(
+              color: scheme.surfaceContainerLow,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 18, 12),
+                child: Row(
+                  children: [
+                    if (widget.onDesktopBack case final back?) ...[
+                      IconButton(
+                        onPressed: back,
+                        tooltip: '返回配置库（Alt+←）',
+                        icon: const Icon(Icons.arrow_back, size: 18),
+                      ),
+                      const SizedBox(width: 10),
+                    ],
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: display(19, weight: 650),
+                          ),
+                          const SizedBox(height: 5),
+                          Text(
+                            _fileName,
+                            overflow: TextOverflow.ellipsis,
+                            style: mono(11, color: scheme.onSurfaceVariant),
+                          ),
+                        ],
                       ),
                     ),
-                  IconButton(
-                    tooltip: '撤销',
-                    onPressed: state.canUndo ? state.undo : null,
-                    icon: const Icon(Icons.undo, size: 18),
-                  ),
-                  IconButton(
-                    tooltip: '重做',
-                    onPressed: state.canRedo ? state.redo : null,
-                    icon: const Icon(Icons.redo, size: 18),
-                  ),
-                  const SizedBox(width: 8),
-                  Tooltip(
-                    message: 'Ctrl+S',
-                    child: FilledButton.icon(
-                      onPressed: canSave ? _save : null,
-                      icon: const Icon(Icons.save_outlined, size: 17),
-                      label: Text(_saving ? '保存中…' : '保存'),
+                    if (state.dirty)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 12),
+                        child: Pill(
+                          label: '未保存',
+                          color: context.semantic.warn,
+                          dense: true,
+                        ),
+                      ),
+                    IconButton(
+                      tooltip: '撤销',
+                      onPressed: state.canUndo ? state.undo : null,
+                      icon: const Icon(Icons.undo, size: 18),
                     ),
-                  ),
-                  const SizedBox(width: 4),
-                  PopupMenuButton<String>(
-                    tooltip: '配置选项',
-                    onSelected: (value) async {
-                      switch (value) {
-                        case 'subscription':
-                          await _subscription();
-                        case 'saveAs':
-                          await _saveAs();
-                      }
-                    },
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(value: 'subscription', child: Text('订阅…')),
-                      PopupMenuItem(value: 'saveAs', child: Text('保存副本…')),
-                    ],
-                  ),
-                ],
+                    IconButton(
+                      tooltip: '重做',
+                      onPressed: state.canRedo ? state.redo : null,
+                      icon: const Icon(Icons.redo, size: 18),
+                    ),
+                    const SizedBox(width: 8),
+                    Tooltip(
+                      message: 'Ctrl+S',
+                      child: FilledButton.icon(
+                        onPressed: canSave ? _save : null,
+                        icon: const Icon(Icons.save_outlined, size: 17),
+                        label: Text(_saving ? '保存中…' : '保存'),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    PopupMenuButton<String>(
+                      tooltip: '配置选项',
+                      onSelected: (value) async {
+                        switch (value) {
+                          case 'subscription':
+                            await _subscription();
+                          case 'saveAs':
+                            await _saveAs();
+                        }
+                      },
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(
+                          value: 'subscription',
+                          child: Text('订阅…'),
+                        ),
+                        PopupMenuItem(value: 'saveAs', child: Text('保存副本…')),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
             TabBar(

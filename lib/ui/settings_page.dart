@@ -84,13 +84,33 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _checking = false;
   bool? _notifications;
   Timer? _reloadTimer;
+  late bool _wasRunning;
 
   SettingsState? get _s => widget.settings;
 
   @override
   void initState() {
     super.initState();
+    _wasRunning = _running;
+    widget.runtime.addListener(_onRuntimeChanged);
     unawaited(_loadNotificationPermission());
+  }
+
+  @override
+  void didUpdateWidget(covariant SettingsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.runtime != oldWidget.runtime) {
+      oldWidget.runtime.removeListener(_onRuntimeChanged);
+      _wasRunning = _running;
+      widget.runtime.addListener(_onRuntimeChanged);
+    }
+  }
+
+  void _onRuntimeChanged() {
+    final running = _running;
+    if (running == _wasRunning) return;
+    _wasRunning = running;
+    if (mounted) setState(() {});
   }
 
   Future<void> _loadNotificationPermission() async {
@@ -133,6 +153,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
+    widget.runtime.removeListener(_onRuntimeChanged);
     _reloadTimer?.cancel();
     super.dispose();
   }
@@ -357,7 +378,14 @@ class _SettingsPageState extends State<SettingsPage> {
                       },
                       onChanged: (v) => _run(() async {
                         await state.setMode(v);
-                        if (_running) await widget.runtime.api.setMode(v);
+                        if (_running) {
+                          final client = widget.runtime.api;
+                          try {
+                            await client.setMode(v);
+                          } finally {
+                            client.close();
+                          }
+                        }
                       }),
                     ),
                     _SwitchRow(
@@ -495,7 +523,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   children: [
                     _SwitchRow(
                       label: '自动保存',
-                      description: '返回上一级时，有改动就询问是否保存',
+                      description: '返回上一级时，无校验错误自动保存',
                       value: state.autoSave,
                       onChanged: (v) => _run(() => state.setAutoSave(v)),
                     ),

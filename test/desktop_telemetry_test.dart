@@ -156,6 +156,14 @@ void main() {
     expect(find.text('audio.example.test:443'), findsOneWidget);
     expect(find.text('static.example.test:443'), findsNothing);
     expect(find.byTooltip('恢复默认顺序'), findsOneWidget);
+    await tester.tap(find.text('audio.example.test:443'));
+    await tester.pumpAndSettle();
+    expect(find.text('连接详情'), findsOneWidget);
+    expect(find.byTooltip('返回连接列表'), findsOneWidget);
+    await tester.tap(find.byTooltip('返回连接列表'));
+    await tester.pumpAndSettle();
+    expect(find.text('连接详情'), findsNothing);
+    expect(find.text('audio.example.test:443'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

@@ -41,19 +41,25 @@ class AndroidUpdateInstaller {
         await sink.addStream(
           response.timeout(_timeout).map((chunk) {
             bytes += chunk.length;
-            if (bytes > apk.size) throw const FormatException('安装包大小不匹配');
-            onProgress(bytes / apk.size);
+            if (apk.size > 0) {
+              if (bytes > apk.size) throw const FormatException('安装包大小不匹配');
+              onProgress(bytes / apk.size);
+            }
             return chunk;
           }),
         );
       } finally {
         await sink.close();
       }
-      if (bytes != apk.size) throw const FormatException('安装包下载不完整');
+      if (apk.size > 0 && bytes != apk.size) {
+        throw const FormatException('安装包下载不完整');
+      }
       return await partial.rename(apkFile.path);
     } finally {
-      if (await partial.exists()) await partial.delete();
-      await temp.delete();
+      try {
+        if (await partial.exists()) await partial.delete();
+        if (await temp.exists()) await temp.delete(recursive: true);
+      } catch (_) {}
     }
   }
 

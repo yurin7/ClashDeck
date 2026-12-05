@@ -3,6 +3,7 @@ package dev.clashdeck
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Kotlin 与 Dart 之间的双向通道持有者。
@@ -13,6 +14,7 @@ import io.flutter.plugin.common.MethodChannel
  */
 object RuntimeBridge {
     private const val CHANNEL = "dev.clashdeck/runtime"
+    private const val CONFIG_TIMEOUT_MS = 5_000L
 
     private val main = Handler(Looper.getMainLooper())
 
@@ -31,7 +33,7 @@ object RuntimeBridge {
 
     /**
      * 请求 Dart 侧用真实 fd 生成运行配置。
-     * 回调在主线程；失败时传 null。
+     * 回调保证只触发一次；通道未就绪、引擎分离或超时时传 null 以便回退模板。
      */
     fun requestConfig(fd: Int, port: Int, secret: String?, tunStack: String, done: (String?) -> Unit) {
         val current = channel
@@ -40,26 +42,46 @@ object RuntimeBridge {
             done(null)
             return
         }
+        val finished = AtomicBoolean(false)
+        val complete: (String?) -> Unit = { value ->
+            if (finished.compareAndSet(false, true)) done(value)
+        }
+        val timeout = Runnable {
+            if (finished.compareAndSet(false, true)) {
+                MihomoCore.log("等待 Dart 生成运行配置超时，回退模板")
+                done(null)
+            }
+        }
+        main.postDelayed(timeout, CONFIG_TIMEOUT_MS)
         main.post {
-            current.invokeMethod(
-                "buildRuntimeConfig",
-                mapOf("fd" to fd, "port" to port, "secret" to secret, "tunStack" to tunStack),
-                object : MethodChannel.Result {
-                    override fun success(result: Any?) {
-                        done(result as? String)
-                    }
+            runCatching {
+                current.invokeMethod(
+                    "buildRuntimeConfig",
+                    mapOf("fd" to fd, "port" to port, "secret" to secret, "tunStack" to tunStack),
+                    object : MethodChannel.Result {
+                        override fun success(result: Any?) {
+                            main.removeCallbacks(timeout)
+                            complete(result as? String)
+                        }
 
-                    override fun error(code: String, message: String?, details: Any?) {
-                        MihomoCore.log("生成运行配置失败：$code $message")
-                        done(null)
-                    }
+                        override fun error(code: String, message: String?, details: Any?) {
+                            main.removeCallbacks(timeout)
+                            MihomoCore.log("生成运行配置失败：$code $message")
+                            complete(null)
+                        }
 
-                    override fun notImplemented() {
-                        MihomoCore.log("Dart 未实现 buildRuntimeConfig")
-                        done(null)
-                    }
-                },
-            )
+                        override fun notImplemented() {
+                            main.removeCallbacks(timeout)
+                            MihomoCore.log("Dart 未实现 buildRuntimeConfig")
+                            complete(null)
+                        }
+                    },
+                )
+            }.onFailure {
+                main.removeCallbacks(timeout)
+                MihomoCore.log("调用 Dart buildRuntimeConfig 异常：${it.message}")
+                complete(null)
+            }
         }
     }
 

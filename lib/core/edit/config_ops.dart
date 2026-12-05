@@ -170,7 +170,8 @@ class ConfigOps {
   /// 与 [ensureDefaultGroup] 的区别：这里**不补齐**已有组的成员（用户可能
   /// 故意把 DIRECT 移出去），只解决"规则默认 target 没有落脚点"的问题。
   static YamlDoc migrateDefaultGroup(YamlDoc doc) {
-    var profile = Profile.from(doc);
+    if (!doc.isValid) return doc;
+    final profile = Profile.from(doc);
     if (profile.group(kDefaultGroupName) != null) return doc;
     // 上一批把默认组叫「默认」；改名时同步改写所有 target 引用。
     if (profile.group(kLegacyDefaultGroupName) != null) {
@@ -186,8 +187,10 @@ class ConfigOps {
       ],
     };
     final current = doc.plainAt(['proxy-groups']);
-    final groups = <Object?>[group, if (current is List) ...current];
-    return doc.apply((e) => e.update(['proxy-groups'], groups));
+    if (current is List && current.isNotEmpty) {
+      return doc.apply((e) => e.insertIntoList(['proxy-groups'], 0, group));
+    }
+    return doc.apply((e) => e.update(['proxy-groups'], <Object?>[group]));
   }
 
   /// 就地替换整个节点（保持位置）。
@@ -313,7 +316,15 @@ class ConfigOps {
     final profile = Profile.from(doc);
     final group = profile.group(name);
     if (group == null) throw ConfigEditException('找不到策略组：$name');
-    return doc.apply((e) => e.remove(['proxy-groups', group.index]));
+    var next = doc;
+    for (final other in profile.groups) {
+      if (other.name != name && other.members.contains(name)) {
+        next = removeGroupMember(next, other.name, name);
+      }
+    }
+    final fresh = Profile.from(next).group(name);
+    if (fresh == null) return next;
+    return next.apply((e) => e.remove(['proxy-groups', fresh.index]));
   }
 
   static YamlDoc patchGroup(
@@ -324,14 +335,27 @@ class ConfigOps {
     final profile = Profile.from(doc);
     final group = profile.group(name);
     if (group == null) throw ConfigEditException('找不到策略组：$name');
-    return doc.apply((e) {
-      changes.forEach((key, value) {
+    var next = doc;
+    var targetName = name;
+    final renamed = changes['name'];
+    if (renamed is String && renamed.trim().isNotEmpty && renamed != name) {
+      next = renameGroup(next, name, renamed);
+      targetName = renamed;
+    }
+    final fresh = Profile.from(next).group(targetName)!;
+    final remaining = <String, Object?>{
+      for (final entry in changes.entries)
+        if (entry.key != 'name') entry.key: entry.value,
+    };
+    if (remaining.isEmpty) return next;
+    return next.apply((e) {
+      remaining.forEach((key, value) {
         if (value == null) {
-          if (group.raw.containsKey(key)) {
-            e.remove(['proxy-groups', group.index, key]);
+          if (fresh.raw.containsKey(key)) {
+            e.remove(['proxy-groups', fresh.index, key]);
           }
         } else {
-          e.update(['proxy-groups', group.index, key], value);
+          e.update(['proxy-groups', fresh.index, key], value);
         }
       });
     });
@@ -339,8 +363,8 @@ class ConfigOps {
 
   /// 整体重写某个组的显式成员列表（顺序即最终顺序）。
   ///
-  /// 写回前统一归一化为「代理节点 → 其它成员 → DIRECT → REJECT」，
-  /// 与 UI、mihomo 的 select 语义保持一致。
+  /// 非 relay 组写回前统一归一化为「代理节点 → 其它成员 → DIRECT → REJECT」；
+  /// relay 组保持调用方传入的链式顺序不变。
   static YamlDoc setGroupMembers(
     YamlDoc doc,
     String groupName,
@@ -349,10 +373,9 @@ class ConfigOps {
     final profile = Profile.from(doc);
     final group = profile.group(groupName);
     if (group == null) throw ConfigEditException('找不到策略组：$groupName');
-    final ordered = normalizeMemberOrder(
-      members,
-      proxyOrder: _proxyOrder(profile),
-    );
+    final ordered = group.type == 'relay'
+        ? members
+        : normalizeMemberOrder(members, proxyOrder: _proxyOrder(profile));
     return _writeMembers(doc, group, ordered);
   }
 
@@ -401,6 +424,7 @@ class ConfigOps {
       if (missingGroupOk) return doc;
       throw ConfigEditException('找不到策略组：$groupName');
     }
+    final keepOrder = appendToEnd || group.type == 'relay';
     if (group.members.contains(member)) {
       return _normalizeMembers(doc, groupName);
     }
@@ -409,7 +433,7 @@ class ConfigOps {
       // proxies 定义顺序重排（否则 A/B/C 删 A 再加回会变成 A/B/C）。
       final memberAt =
           at ??
-          (appendToEnd
+          (keepOrder
               ? group.members.length
               : normalizeMemberOrder(<String>[
                   ...group.members,
@@ -423,8 +447,8 @@ class ConfigOps {
         ),
       );
       // `at` 是调用方明确指定的位置（如「插到内置出站之前」），保留其语义；
-      // appendToEnd 也不做内置出站归一化。其余插入才按规范整理。
-      return at == null && !appendToEnd
+      // appendToEnd / relay 也不做内置出站归一化。其余插入才按规范整理。
+      return at == null && !keepOrder
           ? _normalizeMembers(next, groupName)
           : next;
     }
@@ -473,7 +497,7 @@ class ConfigOps {
     if (to < 0 || to > members.length) {
       throw ConfigEditException('成员位置越界：$to');
     }
-    if (from == to) return doc;
+    if (from == to || from + 1 == to) return doc;
     final node = members[from];
     var next = doc.apply(
       (e) => e.remove(['proxy-groups', group.index, 'proxies', from]),
@@ -509,9 +533,6 @@ class ConfigOps {
 
   static YamlDoc setRules(YamlDoc doc, List<String> rules) {
     final value = rules.map<Object?>((r) => r).toList();
-    if (doc.has(['rules'])) {
-      return doc.apply((e) => e.update(['rules'], value));
-    }
     return doc.apply((e) => e.update(['rules'], value));
   }
 
@@ -550,8 +571,7 @@ class ConfigOps {
     if (from == to) return doc;
     final rule = profile.rules[from].raw;
     var next = doc.apply((e) => e.remove(['rules', from]));
-    final target = from < to ? to : to;
-    next = next.apply((e) => e.insertIntoList(['rules'], target, rule));
+    next = next.apply((e) => e.insertIntoList(['rules'], to, rule));
     return next;
   }
 
@@ -633,41 +653,36 @@ class ConfigOps {
     }
   }
 
-  /// 把 [oldName] 在组成员与规则目标里的引用改成 [newName]。
+  /// 把 [oldName] 在组成员、dialer-proxy、empty-fallback 与规则目标里的引用改成 [newName]。
   static YamlDoc _rewriteReferences(
     YamlDoc doc,
     String oldName,
     String newName,
   ) {
-    var next = doc;
-    var profile = Profile.from(next);
-    // 组成员：从后往前删/插，避免下标漂移。
-    for (final group in profile.groups) {
-      for (var i = group.members.length - 1; i >= 0; i--) {
-        if (group.members[i] != oldName) continue;
-        final liveGroup = Profile.from(next).group(group.name);
-        if (liveGroup == null) continue;
-        next = next.apply(
-          (e) => e.update([
-            'proxy-groups',
-            liveGroup.index,
-            'proxies',
-            i,
-          ], newName),
-        );
+    final profile = Profile.from(doc);
+    return doc.apply((e) {
+      for (final proxy in profile.proxies) {
+        if (proxy.raw['dialer-proxy'] == oldName) {
+          e.update(['proxies', proxy.index, 'dialer-proxy'], newName);
+        }
       }
-    }
-    // 规则目标
-    profile = Profile.from(next);
-    for (final rule in profile.rules) {
-      if (rule.target != oldName) continue;
-      final parts = rule.raw.split(',');
-      final at = rule.targetIndex;
-      if (at >= parts.length) continue;
-      parts[at] = newName;
-      final rebuilt = parts.join(',');
-      next = next.apply((e) => e.update(['rules', rule.index], rebuilt));
-    }
-    return next;
+      for (final group in profile.groups) {
+        if (group.raw['empty-fallback'] == oldName) {
+          e.update(['proxy-groups', group.index, 'empty-fallback'], newName);
+        }
+        for (var i = group.members.length - 1; i >= 0; i--) {
+          if (group.members[i] != oldName) continue;
+          e.update(['proxy-groups', group.index, 'proxies', i], newName);
+        }
+      }
+      for (final rule in profile.rules) {
+        if (rule.target != oldName) continue;
+        final parts = RuleEntry.splitRuleFields(rule.raw);
+        final at = rule.targetIndex;
+        if (at >= parts.length) continue;
+        parts[at] = newName;
+        e.update(['rules', rule.index], parts.join(','));
+      }
+    });
   }
 }

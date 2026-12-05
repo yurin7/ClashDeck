@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../yaml/yaml_doc.dart';
 import 'github_mirror.dart';
@@ -52,20 +53,28 @@ Future<String> fetchText(
       throw ConfigEditException('拉取失败：HTTP ${response.statusCode}');
     }
 
-    final chunks = <int>[];
+    final builder = BytesBuilder(copy: false);
     await for (final chunk in response.timeout(timeout)) {
-      chunks.addAll(chunk);
-      if (chunks.length > maxBytes) {
+      builder.add(chunk);
+      if (builder.length > maxBytes) {
         throw ConfigEditException('文件太大（超过 ${maxBytes ~/ 1024 ~/ 1024} MB）');
       }
     }
-    return utf8.decode(chunks, allowMalformed: true);
+    return utf8.decode(builder.takeBytes(), allowMalformed: true);
   } on ConfigEditException {
     rethrow;
   } on TimeoutException {
     throw ConfigEditException('拉取超时（$url）');
+  } on HandshakeException catch (e) {
+    throw ConfigEditException('TLS 握手失败：${e.message}');
+  } on TlsException catch (e) {
+    throw ConfigEditException('TLS 错误：${e.message}');
+  } on HttpException catch (e) {
+    throw ConfigEditException('HTTP 请求失败：${e.message}');
   } on SocketException catch (e) {
     throw ConfigEditException('网络错误：${e.message}');
+  } on IOException catch (e) {
+    throw ConfigEditException('网络错误：$e');
   } finally {
     if (owned) http.close(force: true);
   }

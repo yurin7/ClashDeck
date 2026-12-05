@@ -10,10 +10,10 @@ String? presetLabelOf(String providerName) {
   return null;
 }
 
-/// `GEOSITE` / `GEOIP` 的 code → 中文名；查不到（或与 code 相同）返回 null。
+/// `GEOSITE` / `GEOIP` 的 code → 中文名；查不到返回 null。
 String? geositeNameOf(String code) {
-  final label = geositeLabelOf(code);
-  return label == code ? null : label;
+  final key = code.trim().toLowerCase();
+  return kGeositeLabels[key];
 }
 
 /// 规则行的主标题：优先给用户能认出的名字。

@@ -17,8 +17,9 @@ bool shouldAcceptNodeDrop({
   required String targetGroup,
   required bool relay,
   required bool alreadyMember,
+  bool readOnlyTarget = false,
 }) {
-  if (relay) return false;
+  if (relay || readOnlyTarget) return false;
   if (fromGroup == targetGroup) return false;
   if (alreadyMember) return false;
   return true;

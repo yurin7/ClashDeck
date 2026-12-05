@@ -142,7 +142,11 @@ class _AppDropdownState<T> extends State<AppDropdown<T>>
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    if (widget.compact && theme.platform == TargetPlatform.windows) {
+      return _desktopMenu(scheme);
+    }
 
     final field = KeyedSubtree(
       key: _fieldKey,
@@ -203,6 +207,63 @@ class _AppDropdownState<T> extends State<AppDropdown<T>>
           : SizedBox(width: double.infinity, child: field),
     );
   }
+
+  Widget _desktopMenu(ColorScheme scheme) => PopupMenuButton<DropdownOption<T>>(
+    tooltip: widget.label ?? _current,
+    enabled: widget.enabled,
+    initialValue: widget.options
+        .where((option) => option.value == widget.value)
+        .firstOrNull,
+    position: PopupMenuPosition.under,
+    onSelected: (option) => widget.onChanged(option.value),
+    itemBuilder: (_) => [
+      for (final option in widget.options)
+        PopupMenuItem(
+          value: option,
+          height: 34,
+          child: Text(
+            option.label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+    ],
+    child: Container(
+      height: 32,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(7),
+        border: Border.all(color: scheme.outlineVariant),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 5,
+        children: [
+          if (widget.icon case final icon?)
+            Icon(icon, size: 15, color: scheme.onSurfaceVariant),
+          Flexible(
+            child: Text(
+              _current,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: widget.enabled
+                    ? scheme.onSurface
+                    : scheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          Icon(
+            Icons.keyboard_arrow_down,
+            size: 15,
+            color: scheme.onSurfaceVariant,
+          ),
+        ],
+      ),
+    ),
+  );
 
   Widget _compactField(BuildContext context, ColorScheme scheme) {
     final enabled = widget.enabled;

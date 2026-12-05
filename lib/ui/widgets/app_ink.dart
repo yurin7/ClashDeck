@@ -17,6 +17,7 @@ class AppInkWell extends StatefulWidget {
     this.onDoubleTap,
     this.onTapCancel,
     this.onTapDown,
+    this.onSecondaryTapDown,
     this.borderRadius,
     this.customBorder,
     this.canRequestFocus = true,
@@ -28,6 +29,7 @@ class AppInkWell extends StatefulWidget {
     this.focusColor,
     this.splashColor,
     this.highlightColor,
+    this.pressScale = true,
   });
 
   final Widget child;
@@ -36,6 +38,7 @@ class AppInkWell extends StatefulWidget {
   final VoidCallback? onDoubleTap;
   final VoidCallback? onTapCancel;
   final ValueChanged<TapDownDetails>? onTapDown;
+  final ValueChanged<TapDownDetails>? onSecondaryTapDown;
   final BorderRadius? borderRadius;
   final ShapeBorder? customBorder;
   final bool canRequestFocus;
@@ -47,6 +50,7 @@ class AppInkWell extends StatefulWidget {
   final Color? focusColor;
   final Color? splashColor;
   final Color? highlightColor;
+  final bool pressScale;
 
   @override
   State<AppInkWell> createState() => _AppInkWellState();
@@ -70,11 +74,12 @@ class _AppInkWellState extends State<AppInkWell> {
         widget.onLongPress != null ||
         widget.onDoubleTap != null ||
         widget.onTapDown != null ||
+        widget.onSecondaryTapDown != null ||
         widget.onTapCancel != null;
 
     final child = interactive
         ? AnimatedScale(
-            scale: _pressed ? 0.985 : 1,
+            scale: _pressed && widget.pressScale ? 0.985 : 1,
             duration: Motion.of(context).fast,
             curve: Curves.easeOutCubic,
             child: Material(
@@ -83,6 +88,7 @@ class _AppInkWellState extends State<AppInkWell> {
                 onTap: widget.onTap,
                 onLongPress: widget.onLongPress,
                 onDoubleTap: widget.onDoubleTap,
+                onSecondaryTapDown: widget.onSecondaryTapDown,
                 onTapCancel: () {
                   _setPressed(false);
                   widget.onTapCancel?.call();
@@ -102,7 +108,15 @@ class _AppInkWellState extends State<AppInkWell> {
                 focusColor: widget.focusColor ?? Colors.transparent,
                 splashColor: widget.splashColor ?? Colors.transparent,
                 highlightColor: widget.highlightColor ?? Colors.transparent,
-                overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+                overlayColor: WidgetStateProperty.resolveWith((states) {
+                  if (states.contains(WidgetState.focused)) {
+                    return widget.focusColor ?? Colors.transparent;
+                  }
+                  if (states.contains(WidgetState.hovered)) {
+                    return widget.hoverColor ?? Colors.transparent;
+                  }
+                  return Colors.transparent;
+                }),
                 splashFactory: NoSplash.splashFactory,
                 child: widget.child,
               ),

@@ -26,6 +26,7 @@ class NodeRow extends StatelessWidget {
     required this.onOpenChanged,
     required this.onTap,
     required this.onMenu,
+    this.onContextMenu,
     required this.onDelete,
     this.fromGroup,
     this.radius = 10,
@@ -45,6 +46,7 @@ class NodeRow extends StatelessWidget {
 
   final VoidCallback onTap;
   final VoidCallback? onMenu;
+  final ValueChanged<Offset>? onContextMenu;
   final VoidCallback onDelete;
 
   /// 拖拽来源组；节点列表里恒为 null。
@@ -152,7 +154,14 @@ class NodeRow extends StatelessWidget {
       ),
     );
 
-    if (desktop) return content;
+    if (desktop) {
+      return GestureDetector(
+        onSecondaryTapDown: onContextMenu == null
+            ? null
+            : (details) => onContextMenu!(details.globalPosition),
+        child: content,
+      );
+    }
     return SlidableRow(
       open: open,
       onOpenChanged: onOpenChanged,

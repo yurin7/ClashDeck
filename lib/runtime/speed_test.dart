@@ -142,13 +142,31 @@ class SpeedTestProgress {
   final double megabytesPerSecond;
 }
 
-/// 协作式取消令牌：下载循环每个分片检查一次。
+/// 协作式取消令牌：支持注册立即中止回调（例如强制关闭 HttpClient）。
 class SpeedTestCancelToken {
   bool _cancelled = false;
+  final List<void Function()> _listeners = <void Function()>[];
 
   bool get isCancelled => _cancelled;
 
-  void cancel() => _cancelled = true;
+  void addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void removeListener(void Function() listener) => _listeners.remove(listener);
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    for (final listener in List<void Function()>.of(_listeners)) {
+      listener();
+    }
+    _listeners.clear();
+  }
 }
 
 /// 测速文件上限：25MB。
@@ -201,21 +219,32 @@ class SpeedDownloader {
     final stopwatch = Stopwatch()..start();
     var bytes = 0;
     var lastReportAt = 0;
+    var timedOut = false;
+    Timer? overallTimer;
+    void abortClient() => client.close(force: true);
+    cancelToken?.addListener(abortClient);
     try {
+      if (cancelToken?.isCancelled ?? false) {
+        return SpeedTestResult.failed('已取消', cancelled: true);
+      }
       client.connectionTimeout = kSpeedTestConnectTimeout;
       client.autoUncompress = false;
       if (proxy != null && proxy.isNotEmpty) {
         client.findProxy = (_) => 'PROXY $proxy';
       }
+      overallTimer = Timer(maxDuration + const Duration(seconds: 2), () {
+        timedOut = true;
+        abortClient();
+      });
       final request = await client
           .getUrl(url)
           .timeout(kSpeedTestConnectTimeout);
       request.followRedirects = true;
-      final response = await request.close();
+      final response = await request.close().timeout(kSpeedTestConnectTimeout);
       if (response.statusCode != HttpStatus.ok) {
         return SpeedTestResult.failed('HTTP ${response.statusCode}');
       }
-      await for (final chunk in response) {
+      await for (final chunk in response.timeout(const Duration(seconds: 4))) {
         if (cancelToken?.isCancelled ?? false) {
           return SpeedTestResult.failed('已取消', cancelled: true);
         }
@@ -234,6 +263,9 @@ class SpeedDownloader {
         }
         if (bytes >= maxBytes || elapsed >= maxDuration) break;
       }
+      if (cancelToken?.isCancelled ?? false) {
+        return SpeedTestResult.failed('已取消', cancelled: true);
+      }
       final elapsed = stopwatch.elapsed;
       if (bytes <= 0) {
         return SpeedTestResult.failed('没有收到数据');
@@ -248,12 +280,29 @@ class SpeedDownloader {
     } on HandshakeException {
       return SpeedTestResult.failed('测速失败：节点 TLS 握手失败（节点可能不可用）');
     } on SocketException {
+      if (cancelToken?.isCancelled ?? false) {
+        return SpeedTestResult.failed('已取消', cancelled: true);
+      }
+      if (timedOut) {
+        return SpeedTestResult.failed('测速失败：下载超时');
+      }
       return SpeedTestResult.failed('测速失败：无法连接到代理端口');
     } on HttpException catch (error) {
+      if (cancelToken?.isCancelled ?? false) {
+        return SpeedTestResult.failed('已取消', cancelled: true);
+      }
       return SpeedTestResult.failed('测速失败：下载中断（${error.message}）');
     } catch (error) {
+      if (cancelToken?.isCancelled ?? false) {
+        return SpeedTestResult.failed('已取消', cancelled: true);
+      }
+      if (timedOut) {
+        return SpeedTestResult.failed('测速失败：下载超时');
+      }
       return SpeedTestResult.failed('测速失败：$error');
     } finally {
+      overallTimer?.cancel();
+      cancelToken?.removeListener(abortClient);
       client.close(force: true);
     }
   }

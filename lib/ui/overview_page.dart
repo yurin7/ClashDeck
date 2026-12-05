@@ -53,33 +53,35 @@ class OverviewPage extends StatefulWidget {
 
 class _OverviewPageState extends State<OverviewPage> {
   final List<double> _history = <double>[];
-  Timer? _poll;
 
   @override
   void initState() {
     super.initState();
     widget.runtime.addListener(_onRuntime);
-    _poll = Timer.periodic(const Duration(seconds: 2), (_) => _sample());
+    widget.runtime.trafficNotifier.addListener(_onTraffic);
     unawaited(widget.runtime.refreshStatus());
   }
 
   @override
   void dispose() {
     widget.runtime.removeListener(_onRuntime);
-    _poll?.cancel();
+    widget.runtime.trafficNotifier.removeListener(_onTraffic);
     super.dispose();
   }
 
   void _onRuntime() {
     if (!mounted) return;
-    _sample();
+    if (widget.runtime.phase != RuntimePhase.running) {
+      _history.clear();
+    }
     setState(() {});
   }
 
-  void _sample() {
-    if (!mounted) return;
-    if (widget.runtime.phase != RuntimePhase.running) return;
-    final value = (widget.runtime.down + widget.runtime.up).toDouble();
+  void _onTraffic() {
+    if (!mounted || widget.runtime.phase != RuntimePhase.running) return;
+    final sample = widget.runtime.trafficNotifier.value;
+    if (sample == null) return;
+    final value = (sample.down + sample.up).toDouble();
     if (value.isNaN || value < 0) return;
     setState(() {
       _history.add(value);
@@ -504,13 +506,10 @@ class _GlobalExitRow extends StatelessWidget {
               for (final node in proxies)
                 SectionedPickerItem<String>(
                   value: node.name,
-                  chip: NodeChip(
-                    node: node,
-                    fromGroup: null,
-                    onOpen: () {},
-                    onMove: () {},
-                    onDelete: () {},
-                    onRemove: () {},
+                  chip: NameChip(
+                    name: node.name,
+                    icon: Icons.dns_outlined,
+                    subtitle: node.type,
                   ),
                   searchText: node.name,
                   selected: settings.globalNode == node.name,
@@ -527,9 +526,12 @@ class _GlobalExitRow extends StatelessWidget {
       return;
     }
 
-    // 选中的是策略组时，再问一次「组里用哪个节点」，这样一次点选就把
+    // 选中的是手动选择策略组时，再问一次「组里用哪个节点」，这样一次点选就把
     // GLOBAL -> 组 -> 节点 这条链走完，不用再去运行页翻两层。
-    final members = _membersOf(picked);
+    final pickedGroup = groups.where((g) => g.name == picked).firstOrNull;
+    final members = pickedGroup?.type == 'select'
+        ? _membersOf(picked)
+        : const <String>[];
     String? member;
     if (members.isNotEmpty) {
       final proxyNames = {for (final node in proxies) node.name};

@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../core/edit/import_rules.dart';
 import '../core/model/app_settings.dart';
+import '../core/model/profile.dart';
 import '../core/net/fetch_text.dart';
 import '../core/validate/validator.dart';
 import '../data/rule_cache.dart';
@@ -147,11 +148,17 @@ class RuntimeController extends ChangeNotifier {
   bool _serviceRunning = false;
 
   Timer? _pollTimer;
+  bool _pollInFlight = false;
+  int _pingFailures = 0;
 
   /// 本次启动时间；内核未运行时为 null。
   DateTime? _startedAt;
   StreamSubscription<({int up, int down})>? _trafficSub;
   MihomoApi? _trafficClient;
+
+  /// 流量速率单独通过 [ValueNotifier] 推送，避免每秒全树通知不展示流量的页面重绘。
+  final ValueNotifier<RuntimeTrafficSample?> trafficNotifier =
+      ValueNotifier<RuntimeTrafficSample?>(null);
   bool _disposed = false;
 
   /// 配置保存后的自动重启：500ms 内多次保存只重启一次。
@@ -221,6 +228,7 @@ class RuntimeController extends ChangeNotifier {
     _disposed = true;
     _restartTimer?.cancel();
     _stopPolling();
+    trafficNotifier.dispose();
     if (windowsKernel == null) _channel.setMethodCallHandler(null);
     if (windowsKernel != null && !_windowsClosing) {
       unawaited(shutdownWindows().catchError((Object _) {}));
@@ -358,6 +366,7 @@ class RuntimeController extends ChangeNotifier {
     _globalExitApplied = false;
     _autoDelayed = false;
     _delayTesting = false;
+    _pingFailures = 0;
     final operation = ++_windowsOperation;
     _setPhase(RuntimePhase.starting);
     try {
@@ -514,6 +523,7 @@ class RuntimeController extends ChangeNotifier {
     _up = 0;
     _down = 0;
     _latestTraffic = null;
+    trafficNotifier.value = null;
     _selected = const {};
     _members = const {};
   }
@@ -576,6 +586,12 @@ class RuntimeController extends ChangeNotifier {
   Future<void> applyStatus(Map<Object?, Object?> status) async {
     try {
       _pid = (status['pid'] as num?)?.toInt();
+      final statusFd = (status['tunFd'] as num?)?.toInt();
+      if (statusFd != null && statusFd > 0) _lastFd = statusFd;
+      final statusStack = status['tunStack'] as String?;
+      if (statusStack != null && statusStack.isNotEmpty) {
+        _startedTunStack = statusStack;
+      }
       final error =
           (status['error'] as String?) ?? (status['errorText'] as String?);
       final kernelState = status['kernelState'] as String?;
@@ -667,6 +683,15 @@ class RuntimeController extends ChangeNotifier {
   /// （同一个 fd），mihomo 会比较 listener 选项并复用现有 TUN，不会关掉我们的 fd。
   Future<bool> reloadConfig() async {
     if (_phase != RuntimePhase.running) return false;
+    final settings = settingsProvider?.call() ?? AppSettings.defaults;
+    // 冷附着（从磁贴/小组件启动后打开 App）拿不到真实 tunFd，用 fd=0 热重载会关掉 TUN；
+    // 改走重启让 Kotlin 重建 TUN 并传入有效 fd。
+    if (windowsKernel == null &&
+        _lastFd <= 0 &&
+        settings.proxyMode == ProxyMode.tun) {
+      await restartIfRunning(reason: '配置已更新', debounce: Duration.zero);
+      return true;
+    }
     final client = api;
     try {
       final text = _buildRuntimeYaml(_lastFd);
@@ -769,6 +794,7 @@ class RuntimeController extends ChangeNotifier {
     if (url == null) {
       return SpeedTestResult.failed('自定义地址不合法');
     }
+    _restartTimer?.cancel();
     final wasActive =
         _phase == RuntimePhase.running || _phase == RuntimePhase.starting;
     final String tempYaml;
@@ -912,8 +938,14 @@ class RuntimeController extends ChangeNotifier {
       try {
         final value = await client.delay(name, url: url, timeoutMs: timeoutMs);
         return (value: value, approx: false);
+      } on MihomoApiException {
+        return (value: null, approx: false);
       } catch (_) {
-        // starting 时 API 可能还没监听：不直接判超时，回退 TCP 一次。
+        // 运行中不能静默回退直连 TCP 探针（App 被排除出 VPN 时直连会掩盖真实断链）；
+        // 仅在 starting 阶段 API 还没监听时回退一次 TCP。
+        if (_phase == RuntimePhase.running) {
+          return (value: null, approx: false);
+        }
       } finally {
         client.close();
       }
@@ -1009,8 +1041,8 @@ class RuntimeController extends ChangeNotifier {
     return path;
   }
 
-  Future<void> _refreshRuntimeView() async {
-    final client = api;
+  Future<void> _refreshRuntimeView({MihomoApi? sharedClient}) async {
+    final client = sharedClient ?? api;
     try {
       final map = await client.proxyMap();
       final selected = <String, String>{};
@@ -1030,7 +1062,7 @@ class RuntimeController extends ChangeNotifier {
     } catch (_) {
       // 内核还没起来时忽略
     } finally {
-      client.close();
+      if (sharedClient == null) client.close();
     }
   }
 
@@ -1043,7 +1075,13 @@ class RuntimeController extends ChangeNotifier {
     _globalExitApplied = true;
     final settings = settingsProvider?.call();
     final saved = settings?.groupNodes ?? const <String, String>{};
+    final profile = Profile.from(_activeConfig());
     for (final entry in saved.entries) {
+      final groupType = profile.group(entry.key)?.type;
+      if (groupType != null && groupType != 'select') {
+        pruneSavedExit?.call(entry.key, null);
+        continue;
+      }
       final members = _members[entry.key];
       if (members == null || !members.contains(entry.value)) {
         // 组没了 / 节点已从组里移除：清掉这条记忆，下次启动不再重放。
@@ -1093,33 +1131,44 @@ class RuntimeController extends ChangeNotifier {
   }
 
   Future<void> _poll() async {
-    if (_disposed) return;
-    if (windowsKernel != null) {
-      if (_phase != RuntimePhase.running) return;
-      if (_trafficSub == null) _subscribeTraffic();
-      await _refreshRuntimeView();
-      return;
-    }
-    final client = api;
+    if (_disposed || _pollInFlight) return;
+    _pollInFlight = true;
     try {
-      final alive = await client.ping();
-      if (_disposed) return;
-      if (!alive) {
-        if (_phase == RuntimePhase.running) {
-          _setError('内核无响应，可能已退出');
-        } else {
-          _setPhase(RuntimePhase.idle);
-        }
-      } else if (_phase != RuntimePhase.running) {
-        _setPhase(RuntimePhase.running);
-        if (_trafficSub == null) _subscribeTraffic();
-        unawaited(_autoDelayOnce());
-      } else {
+      if (windowsKernel != null) {
+        if (_phase != RuntimePhase.running) return;
         if (_trafficSub == null) _subscribeTraffic();
         await _refreshRuntimeView();
+        return;
+      }
+      final client = api;
+      try {
+        final alive = await client.ping();
+        if (_disposed) return;
+        if (!alive) {
+          _pingFailures += 1;
+          if (_phase == RuntimePhase.running) {
+            if (_pingFailures >= 2) {
+              _setError('内核无响应，可能已退出');
+            }
+          } else {
+            _setPhase(RuntimePhase.idle);
+          }
+        } else {
+          _pingFailures = 0;
+          if (_phase != RuntimePhase.running) {
+            _setPhase(RuntimePhase.running);
+            if (_trafficSub == null) _subscribeTraffic();
+            unawaited(_autoDelayOnce());
+          } else {
+            if (_trafficSub == null) _subscribeTraffic();
+            await _refreshRuntimeView(sharedClient: client);
+          }
+        }
+      } finally {
+        client.close();
       }
     } finally {
-      client.close();
+      _pollInFlight = false;
     }
   }
 
@@ -1129,23 +1178,24 @@ class RuntimeController extends ChangeNotifier {
   void _subscribeTraffic() {
     _trafficSub?.cancel();
     _trafficSub = null;
+    _trafficClient?.close();
+    _trafficClient = null;
     final client = api;
     final Stream<({int up, int down})> stream;
     try {
       stream = client.traffic();
     } catch (_) {
-      if (windowsKernel != null) client.close();
+      client.close();
       return;
     }
-    // 运行中的流要持有客户端，Windows 停止时一并关闭循环读取。
-    if (windowsKernel != null) _trafficClient = client;
+    _trafficClient = client;
     void disconnected() {
       if (_trafficClient != client) return;
       _trafficClient = null;
       _trafficSub = null;
       _latestTraffic = null;
+      trafficNotifier.value = null;
       client.close();
-      if (!_disposed) notifyListeners();
     }
 
     _trafficSub = runZonedGuarded<StreamSubscription<({int up, int down})>>(
@@ -1154,8 +1204,9 @@ class RuntimeController extends ChangeNotifier {
           if (_disposed) return;
           _up = event.up;
           _down = event.down;
-          _latestTraffic = (at: DateTime.now(), up: _up, down: _down);
-          notifyListeners();
+          final sample = (at: DateTime.now(), up: _up, down: _down);
+          _latestTraffic = sample;
+          trafficNotifier.value = sample;
         },
         onError: (Object _) => disconnected(),
         onDone: disconnected,
@@ -1197,6 +1248,7 @@ class RuntimeController extends ChangeNotifier {
             break;
           case 'running':
             _serviceRunning = true;
+            _pingFailures = 0;
             _setPhase(RuntimePhase.running);
             unawaited(_refreshRuntimeView());
             _startPolling();
@@ -1205,10 +1257,17 @@ class RuntimeController extends ChangeNotifier {
           case 'stopped':
             _stopPolling();
             _serviceRunning = false;
-            // 停内核后概览不能还挂着上一次的 PID、速率和日志。
+            _pingFailures = 0;
+            // 停内核后概览不能还挂着上一次的 PID、速率、选择、fd 和日志。
             _pid = null;
             _up = 0;
             _down = 0;
+            _latestTraffic = null;
+            trafficNotifier.value = null;
+            _selected = const {};
+            _members = const {};
+            _lastFd = 0;
+            _startedTunStack = null;
             _logs = const <String>[];
             reloadLogs = false;
             _setPhase(RuntimePhase.idle);
@@ -1217,8 +1276,13 @@ class RuntimeController extends ChangeNotifier {
           case 'error':
             _stopPolling();
             _serviceRunning = false;
+            _pingFailures = 0;
             _up = 0;
             _down = 0;
+            _latestTraffic = null;
+            trafficNotifier.value = null;
+            _lastFd = 0;
+            _startedTunStack = null;
             if (message != null) _lastError = message;
             _setPhase(RuntimePhase.error);
             break;

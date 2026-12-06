@@ -68,6 +68,45 @@ class RuntimeConfig {
     '119.29.29.29',
   ];
 
+  /// 避免 QQ/腾讯系客户端、内网发现、NTP 与系统联网检测在 TUN 下拿到 fake-ip 后异常断网或卡握手。
+  static const List<Object?> _defaultFakeIpFilter = [
+    '*.lan',
+    '*.local',
+    '*.arpa',
+    'localhost.ptlogin2.qq.com',
+    'localhost.sec.qq.com',
+    '+.qq.com',
+    '+.tencent.com',
+    '+.weixin.qq.com',
+    '+.wechat.com',
+    '+.qpic.cn',
+    '+.qlogo.cn',
+    '+.gtimg.cn',
+    '+.tenpay.com',
+    'time.*.com',
+    'time.*.gov',
+    'time.*.edu.cn',
+    'time.*.apple.com',
+    'ntp.*.com',
+    '+.ntp.org.cn',
+    '+.pool.ntp.org',
+    'dns.msftncsi.com',
+    'www.msftncsi.com',
+    'www.msftconnecttest.com',
+    '+.msftconnecttest.com',
+    '+.msftncsi.com',
+    'connectivitycheck.gstatic.com',
+    'connectivitycheck.android.com',
+    'connect.rom.miui.com',
+    '+.miwifi.com',
+    '+.market.xiaomi.com',
+    'stun.*.*',
+    'stun.*.*.*',
+    '+.stun.*.*',
+    '+.stun.*.*.*',
+    '+.stun.*.*.*.*',
+  ];
+
   static const Set<String> _udpHopProtocols = <String>{
     'hysteria2',
     'hy2',
@@ -111,8 +150,12 @@ class RuntimeConfig {
     next = _setIfAbsent(next, ['log-level'], 'info');
     next = _setIfAbsent(next, ['mode'], 'rule');
     // 定期保活：防止移动网络 / 运营商 NAT 悄无声息丢弃半开 TCP 隧道导致链式代理卡死。
-    next = _setIfAbsent(next, ['keep-alive-idle'], 60);
-    next = _setIfAbsent(next, ['keep-alive-interval'], 15);
+    next = _setIfAbsent(next, ['keep-alive-idle'], 15);
+    next = _setIfAbsent(next, ['keep-alive-interval'], 10);
+    // 多 IP 域名并发竞速拨号，避免单一失效 IP 拖满 5s TCP 超时。
+    next = _setIfAbsent(next, ['tcp-concurrent'], true);
+    // 让热重载保持各 select 策略组（包括链式展开组）当前选中状态。
+    next = _setIfAbsent(next, ['profile', 'store-selected'], true);
     // mihomo 默认 ipv6: true；只有显式开启时才允许 v6，避免无 v6 路由的 TUN 丢包。
     next = _setIfAbsent(next, ['ipv6'], false);
     if (windows) {
@@ -139,7 +182,7 @@ class RuntimeConfig {
           'auto-route': false,
           'auto-detect-interface': false,
         })
-        ..putIfAbsent('dns-hijack', () => <Object?>['any:53']);
+        ..putIfAbsent('dns-hijack', () => <Object?>['any:53', 'tcp://any:53']);
       if (ipv6 == true) {
         tunOptions['inet6-address'] = <Object?>[tunAddress6];
       } else {
@@ -265,9 +308,32 @@ class RuntimeConfig {
             proxy['udp'] = true;
           }
         }
-        // 链式嵌套多路复用（smux）在闲置或重连后极易整链卡死，展开时移除嵌套 smux。
+        // 链式嵌套多路复用（smux）与闲置长连接池在网络波动后极易整链卡死，对链路节点做稳态加固。
         if (i > 0 || i + 1 < members.length) {
           proxy.remove('smux');
+          final hopType = '${proxy['type'] ?? ''}'.trim().toLowerCase();
+          final hopNetwork = '${proxy['network'] ?? ''}'.trim().toLowerCase();
+          if (hopNetwork == 'grpc') {
+            final rawGrpcOpts = proxy['grpc-opts'];
+            final grpcOpts = rawGrpcOpts is Map
+                ? YamlDoc.toPlainMap(rawGrpcOpts)
+                : <String, Object?>{};
+            final ping = grpcOpts['ping-interval'];
+            if (ping is! num || ping <= 0) {
+              grpcOpts['ping-interval'] = 15;
+            }
+            proxy['grpc-opts'] = grpcOpts;
+          }
+          if (hopType == 'anytls' && !proxy.containsKey('disable-reuse')) {
+            proxy['disable-reuse'] = true;
+          }
+          if (hopType == 'tuic' && !proxy.containsKey('heartbeat-interval')) {
+            proxy['heartbeat-interval'] = 10000;
+          }
+          if ((hopType == 'hysteria2' || hopType == 'hy2') &&
+              !proxy.containsKey('handshake-timeout')) {
+            proxy['handshake-timeout'] = 5;
+          }
         }
         hidden.add(proxy);
         byName[chainName] = proxy;
@@ -289,12 +355,21 @@ class RuntimeConfig {
 
   /// 保证 DNS 段存在且为 fake-ip（TUN 下最稳），但**不覆盖**用户已写的值。
   static YamlDoc _ensureDns(YamlDoc doc) {
+    final allowIpv6 = doc.plainAt(['ipv6']) == true;
     final dns = doc.plainAt(['dns']);
     if (dns is Map) {
       var next = doc;
       next = _setIfAbsent(next, ['dns', 'enable'], true);
+      if (!allowIpv6) {
+        next = _setIfAbsent(next, ['dns', 'ipv6'], false);
+      }
       next = _setIfAbsent(next, ['dns', 'enhanced-mode'], 'fake-ip');
       next = _setIfAbsent(next, ['dns', 'fake-ip-range'], '198.18.0.1/16');
+      next = _setIfAbsent(next, [
+        'dns',
+        'fake-ip-filter',
+      ], _defaultFakeIpFilter);
+      next = _setIfAbsent(next, ['dns', 'fake-ip-filter-mode'], 'blacklist');
       next = _setIfAbsent(next, ['dns', 'nameserver'], _defaultNameserver);
       next = _setIfAbsent(next, [
         'dns',
@@ -311,8 +386,11 @@ class RuntimeConfig {
       ['dns'],
       <String, Object?>{
         'enable': true,
+        'ipv6': allowIpv6,
         'enhanced-mode': 'fake-ip',
         'fake-ip-range': '198.18.0.1/16',
+        'fake-ip-filter': _defaultFakeIpFilter,
+        'fake-ip-filter-mode': 'blacklist',
         'nameserver': _defaultNameserver,
         'default-nameserver': _defaultDefaultNameserver,
         'proxy-server-nameserver': _defaultNameserver,
@@ -333,7 +411,7 @@ class RuntimeConfig {
   /// 路径不存在时才写。
   static YamlDoc _setIfAbsent(YamlDoc doc, List<Object?> path, Object? value) {
     if (doc.has(path)) return doc;
-    return ConfigOps.setAt(doc, path, value);
+    return ConfigOps.setAtOrCreate(doc, path, value);
   }
 
   static bool _deepEquals(Object? a, Object? b) {

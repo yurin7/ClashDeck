@@ -4,13 +4,19 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.Process
 import android.system.Os
 import android.system.OsConstants
@@ -21,6 +27,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
+import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -120,9 +127,18 @@ class ClashVpnService : VpnService() {
     @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
+    private var powerReceiver: BroadcastReceiver? = null
+    @Volatile
     private var lastNetworkHandle: Long? = null
     @Volatile
+    private var lastLinkAddresses: String? = null
+    @Volatile
+    private var screenOffAtMs: Long = 0L
+    @Volatile
+    private var lastResetAtMs: Long = 0L
+    @Volatile
     private var pendingResetTask: ScheduledFuture<*>? = null
+    private val recentDialTimeouts = ArrayDeque<Long>()
     private var fromAction: Boolean = false
     private var profileName: String = ""
     private var globalExit: String = ""
@@ -376,39 +392,106 @@ class ClashVpnService : VpnService() {
 
     private fun registerNetworkMonitor() {
         unregisterNetworkMonitor()
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cm = getSystemService(ConnectivityManager::class.java)
         lastNetworkHandle = null
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                runCatching { setUnderlyingNetworks(arrayOf(network)) }
-                val handle = network.networkHandle
-                val previous = lastNetworkHandle
-                lastNetworkHandle = handle
-                if (previous != null && previous != handle) {
-                    MihomoCore.log("底层网络切换，准备重置内核连接与 DNS 缓存")
-                    scheduleCoreNetworkReset()
-                }
-            }
-
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                runCatching { setUnderlyingNetworks(arrayOf(network)) }
-                val handle = network.networkHandle
-                if (lastNetworkHandle == null) {
+        lastLinkAddresses = null
+        screenOffAtMs = 0L
+        synchronized(recentDialTimeouts) { recentDialTimeouts.clear() }
+        // 保持 underlying networks 为 null（让系统自动跟踪物理网络，确保 QQ 等应用拿到 VALIDATED 能力），
+        // 只监听物理互联网变化以重建过期连接和出站池。
+        runCatching { setUnderlyingNetworks(null) }
+        if (cm != null) {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val handle = network.networkHandle
+                    val previous = lastNetworkHandle
                     lastNetworkHandle = handle
+                    if (previous != null && previous != handle) {
+                        lastLinkAddresses = null
+                        MihomoCore.log("底层网络切换，准备重建内核连接与出站池")
+                        scheduleCoreNetworkReset("底层网络切换")
+                    }
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                    val handle = network.networkHandle
+                    val addresses = linkProperties.linkAddresses
+                        .mapNotNull { it.address.hostAddress }
+                        .sorted()
+                        .joinToString(",")
+                    val prevHandle = lastNetworkHandle
+                    val prevAddresses = lastLinkAddresses
+                    if (prevHandle == null) {
+                        lastNetworkHandle = handle
+                        lastLinkAddresses = addresses
+                        return
+                    }
+                    if (prevHandle == handle && prevAddresses != null && prevAddresses != addresses) {
+                        lastLinkAddresses = addresses
+                        MihomoCore.log("物理网络地址变化，准备重建内核连接与出站池")
+                        scheduleCoreNetworkReset("网络地址变化")
+                        return
+                    }
+                    lastLinkAddresses = addresses
+                }
+
+                override fun onLost(network: Network) {
+                    if (lastNetworkHandle == network.networkHandle) {
+                        lastLinkAddresses = null
+                    }
                 }
             }
-
-            override fun onLost(network: Network) {
-                if (lastNetworkHandle == network.networkHandle) {
-                    runCatching { setUnderlyingNetworks(null) }
+            runCatching {
+                cm.registerNetworkCallback(request, callback)
+                networkCallback = callback
+            }.onFailure {
+                MihomoCore.log("注册网络状态监听失败（忽略）：${it.message}")
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (!running || !MihomoCore.isRunning) return
+                when (intent?.action) {
+                    PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
+                        val pm = getSystemService(PowerManager::class.java)
+                        if (pm != null && !pm.isDeviceIdleMode) {
+                            MihomoCore.log("退出低电耗模式，准备恢复内核连接与出站池")
+                            scheduleCoreNetworkReset("退出低电耗模式", delayMs = 300L, minCooldownMs = 10_000L)
+                        }
+                    }
+                    Intent.ACTION_SCREEN_OFF -> {
+                        screenOffAtMs = System.currentTimeMillis()
+                    }
+                    Intent.ACTION_SCREEN_ON -> {
+                        val offAt = screenOffAtMs
+                        screenOffAtMs = 0L
+                        if (offAt > 0L && System.currentTimeMillis() - offAt >= 60_000L) {
+                            MihomoCore.log("长时熄屏唤醒，准备刷新内核出站连接")
+                            scheduleCoreNetworkReset("长时熄屏唤醒", delayMs = 300L, minCooldownMs = 15_000L)
+                        }
+                    }
                 }
             }
         }
         runCatching {
-            cm.registerDefaultNetworkCallback(callback)
-            networkCallback = callback
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(receiver, filter)
+            }
+            powerReceiver = receiver
         }.onFailure {
-            MihomoCore.log("注册网络状态监听失败（忽略）：${it.message}")
+            MihomoCore.log("注册休眠状态监听失败（忽略）：${it.message}")
         }
     }
 
@@ -416,34 +499,99 @@ class ClashVpnService : VpnService() {
         pendingResetTask?.cancel(false)
         pendingResetTask = null
         lastNetworkHandle = null
+        lastLinkAddresses = null
+        screenOffAtMs = 0L
+        synchronized(recentDialTimeouts) { recentDialTimeouts.clear() }
         val callback = networkCallback
         networkCallback = null
         if (callback != null) {
             val cm = getSystemService(ConnectivityManager::class.java)
             runCatching { cm?.unregisterNetworkCallback(callback) }
         }
+        val receiver = powerReceiver
+        powerReceiver = null
+        if (receiver != null) {
+            runCatching { unregisterReceiver(receiver) }
+        }
     }
 
-    private fun scheduleCoreNetworkReset() {
+    fun onCoreLogLine(line: String) {
+        if (!running || !MihomoCore.isRunning) return
+        val isDialTimeout = line.contains("dial ") && (
+            line.contains("connect error: context deadline exceeded") ||
+                line.contains("i/o timeout") ||
+                line.contains("use of closed network connection")
+            )
+        if (!isDialTimeout) return
+        val now = System.currentTimeMillis()
+        val trigger = synchronized(recentDialTimeouts) {
+            recentDialTimeouts.addLast(now)
+            while (recentDialTimeouts.isNotEmpty() && now - recentDialTimeouts.first() > 15_000L) {
+                recentDialTimeouts.removeFirst()
+            }
+            if (recentDialTimeouts.size >= 3) {
+                recentDialTimeouts.clear()
+                true
+            } else {
+                false
+            }
+        }
+        if (trigger) {
+            MihomoCore.log("检测到连续拨号超时，触发内核出站池与连接自愈")
+            scheduleCoreNetworkReset("连续拨号超时", delayMs = 200L, minCooldownMs = 30_000L)
+        }
+    }
+
+    private fun scheduleCoreNetworkReset(
+        reason: String,
+        delayMs: Long = 500L,
+        minCooldownMs: Long = 5_000L,
+    ) {
+        val now = System.currentTimeMillis()
+        if (now - lastResetAtMs < minCooldownMs) return
         pendingResetTask?.cancel(false)
         pendingResetTask = networkResetScheduler.schedule({
             if (!running || !MihomoCore.isRunning) return@schedule
+            val execNow = System.currentTimeMillis()
+            if (execNow - lastResetAtMs < minCooldownMs) return@schedule
+            lastResetAtMs = execNow
             val port = activePort
             val secret = activeSecret
+            MihomoCore.log("执行网络状态恢复（$reason）")
             resetMihomoEndpoint(port, secret, "DELETE", "/connections")
             resetMihomoEndpoint(port, secret, "POST", "/cache/dns/flush")
-        }, 500, TimeUnit.MILLISECONDS)
+            resetMihomoEndpoint(
+                port,
+                secret,
+                "PUT",
+                "/configs?force=false",
+                body = "{\"path\":\"\",\"payload\":\"\"}",
+            )
+        }, delayMs, TimeUnit.MILLISECONDS)
     }
 
-    private fun resetMihomoEndpoint(port: Int, secret: String?, method: String, path: String) {
+    private fun resetMihomoEndpoint(
+        port: Int,
+        secret: String?,
+        method: String,
+        path: String,
+        body: String? = null,
+    ) {
         var conn: HttpURLConnection? = null
         try {
             conn = (URL("http://127.0.0.1:$port$path").openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = 2_000
-                readTimeout = 2_000
+                readTimeout = 3_000
                 instanceFollowRedirects = false
                 if (!secret.isNullOrEmpty()) setRequestProperty("Authorization", "Bearer $secret")
+                if (body != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+            }
+            if (body != null) {
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             conn.responseCode
         } catch (_: Throwable) {

@@ -55,7 +55,7 @@ rules:
     final doc = YamlDoc.parse(out);
     expect(doc.plainAt(['dns', 'enable']), isTrue);
     expect(doc.plainAt(['dns', 'fake-ip-range']), '198.18.0.1/16');
-    expect(doc.plainAt(['tun', 'dns-hijack']), ['any:53']);
+    expect(doc.plainAt(['tun', 'dns-hijack']), ['any:53', 'tcp://any:53']);
   });
 
   test('Windows TUN 由内核建网卡，禁用时即使 YAML 含 TUN 也只监听端口', () {

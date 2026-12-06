@@ -183,7 +183,9 @@ object MihomoCore {
                                 for (i in 0 until read) {
                                     val b = buffer[i].toInt() and 0xFF
                                     if (b == 10) {
-                                        log(pendingBytes.toString("UTF-8"))
+                                        val line = pendingBytes.toString("UTF-8")
+                                        log(line)
+                                        ClashVpnService.instance?.onCoreLogLine(line)
                                         pendingBytes.reset()
                                     } else {
                                         pendingBytes.write(b)
@@ -208,7 +210,9 @@ object MihomoCore {
             val hasMore = logFile.exists() && logFile.length() > offset
             if (!activeForPid && !readSomething && !hasMore) {
                 if (pendingBytes.size() > 0) {
-                    log(pendingBytes.toString("UTF-8"))
+                    val line = pendingBytes.toString("UTF-8")
+                    log(line)
+                    ClashVpnService.instance?.onCoreLogLine(line)
                     pendingBytes.reset()
                 }
                 return

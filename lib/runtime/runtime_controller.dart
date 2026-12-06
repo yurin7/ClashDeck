@@ -696,6 +696,10 @@ class RuntimeController extends ChangeNotifier {
     try {
       final text = _buildRuntimeYaml(_lastFd);
       await client.loadPayload(text);
+      if (windowsKernel == null) {
+        await _persistRuntimeYaml(text);
+        await _persistRuntimeTemplate(text);
+      }
       unawaited(_refreshRuntimeView());
       return true;
     } catch (error) {
@@ -1006,6 +1010,20 @@ class RuntimeController extends ChangeNotifier {
   }
 
   // -------------------------------------------------------------------- 内部
+
+  /// 原子写 runtime.yaml（临时文件 + rename），供内核热重载时从磁盘读取最新配置。
+  Future<void> _persistRuntimeYaml(String yaml) async {
+    final dir = _workDir;
+    if (dir == null) return;
+    try {
+      final target = File('$dir/runtime.yaml');
+      final tmp = File('${target.path}.tmp');
+      await tmp.writeAsString(yaml, flush: true);
+      await tmp.rename(target.path);
+    } catch (_) {
+      // 私有目录写失败极少见；忽略以免阻塞热重载返回。
+    }
+  }
 
   /// 原子写 runtime.yaml.tpl（临时文件 + rename），与真实配置同目录。
   Future<void> _persistRuntimeTemplate(String yaml) async {

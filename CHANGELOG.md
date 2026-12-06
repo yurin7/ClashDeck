@@ -1,5 +1,12 @@
 # 更新日志
 
+## [0.4.2] - 2026-12-06
+
+### Fixed
+
+- 修复 Android TUN + `fake-ip` 下 QQ 等国内即时通讯与联网检测应用无法联网的问题：补充内置 `fake-ip-filter`（覆盖 QQ/腾讯系、微信、局域网、NTP 与 STUN）、启用 `tcp://any:53` DNS 劫持与 `dns.ipv6` 默认策略，并取消手动覆盖 `setUnderlyingNetworks`，保留系统对物理网络的自动能力校验。
+- 修复链式代理（`relay`）运行一段时间后出现 `connect error: context deadline exceeded` 断连但单节点延迟仍正常的问题：收紧保活参数（`keep-alive-idle: 15` / `keep-alive-interval: 10`）、默认开启 `tcp-concurrent`、为链式节点注入 `gRPC`/`AnyTLS`/`TUIC`/`Hysteria2` 连接池与健康检查加固参数，并在 Android 物理网络变化、IP 变动、退出低电耗/熄屏唤醒以及连续拨号超时时自动触发 `DELETE /connections`、`POST /cache/dns/flush` 与热重载重建出站连接池。
+
 ## [0.4.1] - 2026-12-06
 
 ### Fixed

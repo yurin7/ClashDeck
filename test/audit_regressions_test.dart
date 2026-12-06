@@ -249,17 +249,34 @@ rules:
           tunStack: 'gvisor',
         );
         final parsed = loadYaml(built) as YamlMap;
-        expect(parsed['keep-alive-idle'], 60);
-        expect(parsed['keep-alive-interval'], 15);
+        expect(parsed['keep-alive-idle'], 15);
+        expect(parsed['keep-alive-interval'], 10);
+        expect(parsed['tcp-concurrent'], isTrue);
+        expect((parsed['profile'] as YamlMap)['store-selected'], isTrue);
 
         final dns = parsed['dns'] as YamlMap;
         expect(dns['proxy-server-nameserver'], isA<YamlList>());
+        expect(dns['ipv6'], isFalse);
+        expect(dns['fake-ip-filter-mode'], 'blacklist');
+        final fakeIpFilter = (dns['fake-ip-filter'] as YamlList)
+            .map((e) => '$e')
+            .toList();
+        expect(
+          fakeIpFilter,
+          containsAll([
+            '+.qq.com',
+            'localhost.ptlogin2.qq.com',
+            '+.tencent.com',
+            '+.weixin.qq.com',
+          ]),
+        );
 
         final tun = parsed['tun'] as YamlMap;
         expect(tun['gso'], isTrue);
         expect(tun['mtu'], 1400);
         expect(tun['file-descriptor'], 17);
         expect(tun['stack'], 'gvisor');
+        expect(tun['dns-hijack'], ['any:53', 'tcp://any:53']);
 
         final proxies = (parsed['proxies'] as YamlList).cast<YamlMap>();
         final byName = {for (final p in proxies) '${p['name']}': p};
@@ -268,7 +285,73 @@ rules:
         expect(hop1['udp'], isTrue);
         expect(hop1.containsKey('smux'), isFalse);
         expect(hop2['dialer-proxy'], '__chain_链式_1');
+        expect(hop2['handshake-timeout'], 5);
         expect(hop2.containsKey('smux'), isFalse);
+      },
+    );
+
+    test(
+      'RuntimeConfig 保留自定义 fake-ip-filter，并为链路中的 gRPC/AnyTLS/TUIC 节点加固保活参数',
+      () {
+        const yaml = '''
+mixed-port: 7890
+dns:
+  enable: true
+  fake-ip-filter:
+    - custom.example.com
+proxies:
+  - name: grpc_hop
+    type: vless
+    server: 1.1.1.1
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    network: grpc
+  - name: anytls_hop
+    type: anytls
+    server: 2.2.2.2
+    port: 443
+    password: pw
+  - name: tuic_hop
+    type: tuic
+    server: 3.3.3.3
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    password: pw
+  - name: tuic_custom
+    type: tuic
+    server: 4.4.4.4
+    port: 443
+    uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+    password: pw
+    heartbeat-interval: 25000
+proxy-groups:
+  - name: 链路
+    type: relay
+    proxies:
+      - grpc_hop
+      - anytls_hop
+      - tuic_hop
+      - tuic_custom
+rules:
+  - MATCH,链路
+''';
+        final built = RuntimeConfig.buildRuntimeYaml(
+          YamlDoc.parse(yaml),
+          tunFileDescriptor: 21,
+        );
+        final parsed = loadYaml(built) as YamlMap;
+        final dns = parsed['dns'] as YamlMap;
+        expect(dns['fake-ip-filter'], ['custom.example.com']);
+
+        final proxies = (parsed['proxies'] as YamlList).cast<YamlMap>();
+        final byName = {for (final p in proxies) '${p['name']}': p};
+        expect(
+          (byName['__chain_链路_1']!['grpc-opts'] as YamlMap)['ping-interval'],
+          15,
+        );
+        expect(byName['__chain_链路_2']!['disable-reuse'], isTrue);
+        expect(byName['__chain_链路_3']!['heartbeat-interval'], 10000);
+        expect(byName['__chain_链路_4']!['heartbeat-interval'], 25000);
       },
     );
 

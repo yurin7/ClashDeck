@@ -1,7 +1,7 @@
 name: clashdeck
 description: "Clash / mihomo 配置可视化编辑器"
 publish_to: 'none'
-version: 0.4.2+2112
+version: 0.4.3+2113
 
 environment:
   sdk: ^3.14.0

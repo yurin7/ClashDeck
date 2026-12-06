@@ -93,4 +93,78 @@ tun:
     expect(local.plainAt(['tun', 'enable']), isFalse);
     expect(source.plainAt(['tun', 'enable']), isTrue);
   });
+
+  test('运行配置默认关闭 quic-go GSO/ECN 并保留用户显式设置', () {
+    const plain = '''
+mixed-port: 7890
+proxies: []
+rules:
+  - MATCH,DIRECT
+''';
+    final defaulted = YamlDoc.parse(
+      RuntimeConfig.buildRuntimeYaml(
+        YamlDoc.parse(plain),
+        tunFileDescriptor: 7,
+      ),
+    );
+    expect(defaulted.plainAt(['experimental', 'quic-go-disable-gso']), isTrue);
+    expect(defaulted.plainAt(['experimental', 'quic-go-disable-ecn']), isTrue);
+
+    const custom = '''
+mixed-port: 7890
+experimental:
+  quic-go-disable-gso: false
+proxies: []
+rules:
+  - MATCH,DIRECT
+''';
+    final preserved = YamlDoc.parse(
+      RuntimeConfig.buildRuntimeYaml(
+        YamlDoc.parse(custom),
+        tunFileDescriptor: 7,
+      ),
+    );
+    expect(preserved.plainAt(['experimental', 'quic-go-disable-gso']), isFalse);
+    expect(preserved.plainAt(['experimental', 'quic-go-disable-ecn']), isTrue);
+  });
+
+  test('非链式单节点运行配置补充保活与握手超时且不改动用户原文档', () {
+    const raw = '''
+mixed-port: 7890
+proxies:
+  - {name: hy, type: hysteria2, server: h.example, port: 443, password: p}
+  - {name: hy-custom, type: hy2, server: h2.example, port: 443, password: p, handshake-timeout: 8}
+  - {name: tuic-node, type: tuic, server: t.example, port: 443, uuid: u, password: p}
+  - {name: any-node, type: anytls, server: a.example, port: 443, password: p}
+  - {name: grpc-node, type: vless, server: g.example, port: 443, uuid: u, network: grpc}
+  - {name: wg-node, type: wireguard, server: w.example, port: 51820, ip: 10.0.0.2, private-key: pk, public-key: pub}
+proxy-groups:
+  - {name: DEFAULT, type: select, proxies: [hy, tuic-node, any-node, grpc-node, wg-node]}
+rules:
+  - MATCH,DEFAULT
+''';
+    final source = YamlDoc.parse(raw);
+    final out = RuntimeConfig.buildRuntimeYaml(source, tunFileDescriptor: 7);
+    final runtime = YamlDoc.parse(out);
+    final proxies = (runtime.plainAt(['proxies']) as List).cast<Map>();
+    final byName = <String, Map>{for (final p in proxies) '${p['name']}': p};
+
+    expect(byName['hy']!['handshake-timeout'], 5);
+    expect(byName['hy-custom']!['handshake-timeout'], 8);
+
+    expect(byName['tuic-node']!['heartbeat-interval'], 10000);
+    expect(byName['tuic-node']!['request-timeout'], 5000);
+    expect(byName['tuic-node']!['disable-mtu-discovery'], isTrue);
+
+    expect(byName['any-node']!['idle-session-check-interval'], 10);
+    expect(byName['any-node']!['idle-session-timeout'], 15);
+    expect(byName['any-node']!.containsKey('disable-reuse'), isFalse);
+
+    expect((byName['grpc-node']!['grpc-opts'] as Map)['ping-interval'], 15);
+    expect(byName['wg-node']!['persistent-keepalive'], 25);
+
+    // 原文档不被修改
+    final srcProxies = (source.plainAt(['proxies']) as List).cast<Map>();
+    expect(srcProxies.first.containsKey('handshake-timeout'), isFalse);
+  });
 }

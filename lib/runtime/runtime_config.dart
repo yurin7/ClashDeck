@@ -138,6 +138,7 @@ class RuntimeConfig {
     // mihomo 1.10 起不再支持 `type: relay`，链式代理要在运行配置里展开成
     // dialer-proxy 链。只改派生文件：用户配置与 sidecar 保持原样。
     next = _expandRelayGroups(next);
+    next = _hardenRuntimeProxies(next);
 
     next = _set(next, ['external-controller'], controller);
     if (secret != null && secret.isNotEmpty) {
@@ -158,6 +159,9 @@ class RuntimeConfig {
     next = _setIfAbsent(next, ['profile', 'store-selected'], true);
     // mihomo 默认 ipv6: true；只有显式开启时才允许 v6，避免无 v6 路由的 TUN 丢包。
     next = _setIfAbsent(next, ['ipv6'], false);
+    // Android / Linux 环境下部分 Wi-Fi 与蜂窝驱动开启 GSO/ECN 会导致 QUIC UDP 静默丢包。
+    next = _setIfAbsent(next, ['experimental', 'quic-go-disable-gso'], true);
+    next = _setIfAbsent(next, ['experimental', 'quic-go-disable-ecn'], true);
     if (windows) {
       next = _setIfAbsent(next, ['find-process-mode'], 'always');
     }
@@ -312,28 +316,10 @@ class RuntimeConfig {
         if (i > 0 || i + 1 < members.length) {
           proxy.remove('smux');
           final hopType = '${proxy['type'] ?? ''}'.trim().toLowerCase();
-          final hopNetwork = '${proxy['network'] ?? ''}'.trim().toLowerCase();
-          if (hopNetwork == 'grpc') {
-            final rawGrpcOpts = proxy['grpc-opts'];
-            final grpcOpts = rawGrpcOpts is Map
-                ? YamlDoc.toPlainMap(rawGrpcOpts)
-                : <String, Object?>{};
-            final ping = grpcOpts['ping-interval'];
-            if (ping is! num || ping <= 0) {
-              grpcOpts['ping-interval'] = 15;
-            }
-            proxy['grpc-opts'] = grpcOpts;
-          }
           if (hopType == 'anytls' && !proxy.containsKey('disable-reuse')) {
             proxy['disable-reuse'] = true;
           }
-          if (hopType == 'tuic' && !proxy.containsKey('heartbeat-interval')) {
-            proxy['heartbeat-interval'] = 10000;
-          }
-          if ((hopType == 'hysteria2' || hopType == 'hy2') &&
-              !proxy.containsKey('handshake-timeout')) {
-            proxy['handshake-timeout'] = 5;
-          }
+          _applyProxyStabilityDefaults(proxy);
         }
         hidden.add(proxy);
         byName[chainName] = proxy;
@@ -351,6 +337,81 @@ class RuntimeConfig {
     next = ConfigOps.setAt(next, ['proxies'], <Object?>[...proxies, ...hidden]);
     next = ConfigOps.setAt(next, ['proxy-groups'], groups);
     return next;
+  }
+
+  /// 对运行配置中的所有代理节点补充移动网络保活与握手超时默认值（不覆盖用户显式配置）。
+  static YamlDoc _hardenRuntimeProxies(YamlDoc doc) {
+    final rawProxies = doc.plainAt(['proxies']);
+    if (rawProxies is! List || rawProxies.isEmpty) return doc;
+    var changed = false;
+    final updated = <Object?>[];
+    for (final raw in rawProxies) {
+      if (raw is! Map) {
+        updated.add(raw);
+        continue;
+      }
+      final proxy = YamlDoc.toPlainMap(raw);
+      if (_applyProxyStabilityDefaults(proxy)) changed = true;
+      updated.add(proxy);
+    }
+    if (!changed) return doc;
+    return ConfigOps.setAt(doc, ['proxies'], updated);
+  }
+
+  static bool _applyProxyStabilityDefaults(Map<String, Object?> proxy) {
+    var changed = false;
+    final type = '${proxy['type'] ?? ''}'.trim().toLowerCase();
+    final network = '${proxy['network'] ?? ''}'.trim().toLowerCase();
+    if (network == 'grpc') {
+      final rawGrpcOpts = proxy['grpc-opts'];
+      final grpcOpts = rawGrpcOpts is Map
+          ? YamlDoc.toPlainMap(rawGrpcOpts)
+          : <String, Object?>{};
+      final ping = grpcOpts['ping-interval'];
+      if (ping is! num || ping <= 0) {
+        grpcOpts['ping-interval'] = 15;
+        proxy['grpc-opts'] = grpcOpts;
+        changed = true;
+      }
+    }
+    if ((type == 'hysteria2' || type == 'hy2') &&
+        !proxy.containsKey('handshake-timeout')) {
+      proxy['handshake-timeout'] = 5;
+      changed = true;
+    }
+    if (type == 'tuic') {
+      if (!proxy.containsKey('heartbeat-interval')) {
+        proxy['heartbeat-interval'] = 10000;
+        changed = true;
+      }
+      if (!proxy.containsKey('request-timeout')) {
+        proxy['request-timeout'] = 5000;
+        changed = true;
+      }
+      if (!proxy.containsKey('disable-mtu-discovery')) {
+        proxy['disable-mtu-discovery'] = true;
+        changed = true;
+      }
+    }
+    if (type == 'anytls' && proxy['disable-reuse'] != true) {
+      // mihomo treats <= 5s as invalid and falls back to 30s.
+      if (!proxy.containsKey('idle-session-check-interval')) {
+        proxy['idle-session-check-interval'] = 10;
+        changed = true;
+      }
+      if (!proxy.containsKey('idle-session-timeout')) {
+        proxy['idle-session-timeout'] = 15;
+        changed = true;
+      }
+    }
+    if (type == 'wireguard') {
+      final keepalive = proxy['persistent-keepalive'];
+      if (keepalive is! num || keepalive <= 0) {
+        proxy['persistent-keepalive'] = 25;
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   /// 保证 DNS 段存在且为 fake-ip（TUN 下最稳），但**不覆盖**用户已写的值。

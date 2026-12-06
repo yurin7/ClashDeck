@@ -1,5 +1,13 @@
 # 更新日志
 
+## [0.4.3] - 2026-12-06
+
+### Fixed
+
+- 修复非链式（单节点）及链式代理在 Android 长时间运行后出现 `[TCP] dial ... error: context deadline exceeded` 断连的问题：默认注入 `experimental.quic-go-disable-gso: true` 与 `experimental.quic-go-disable-ecn: true`，并为所有运行时出站节点（Hysteria2、TUIC、AnyTLS、gRPC、WireGuard）补充握手超时与移动网络保活默认参数（不覆盖用户显式配置，不修改用户源文件）。
+- 修复 Android `ClashVpnService` 拨号超时自愈未匹配裸 `context deadline exceeded` / `no recent network activity` / `handshake timeout` 的问题，并将连续超时检测窗口与 REST 重载读超时调优至更稳健阈值。
+- 重构 Android 物理网络监控（`NetworkRecoveryTracker`）：按以太网 > Wi-Fi > 蜂窝优先级跟踪主网络，避免 Wi-Fi 与蜂窝共存时的状态抖动，并确保 Wi-Fi 断开切向备用蜂窝网络以及全网断开再重连时立即重建内核出站连接与 DNS 池。
+
 ## [0.4.2] - 2026-12-06
 
 ### Fixed

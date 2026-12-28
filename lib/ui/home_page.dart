@@ -479,7 +479,6 @@ class _HomePageState extends State<HomePage> {
             sliver: SliverToBoxAdapter(
               child: SectionTitle(
                 title: '我的配置',
-                subtitle: '点开编辑节点、策略组与规则',
                 trailing: Pill(label: '${_items.length} 份', dense: true),
               ),
             ),
@@ -618,11 +617,7 @@ class _Hero extends StatelessWidget {
             ),
           ],
         ),
-        Text(
-          'YAML AS DATABASE · LOSSLESS EDIT · MIHOMO CORE',
-          style: mono(10, color: scheme.onSurfaceVariant, letterSpacing: 1.5),
-        ),
-        const SizedBox(height: Insets.lg),
+        const SizedBox(height: Insets.md),
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [

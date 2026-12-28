@@ -725,7 +725,6 @@ class _RulesTabState extends State<RulesTab> {
     final sections = [
       (
         title: '本地精确规则',
-        subtitle: '手写的域名 / IP / 进程规则，先于在线规则集匹配',
         rules: local,
         zone: RuleZone.local,
         open: _localOpen,
@@ -734,7 +733,6 @@ class _RulesTabState extends State<RulesTab> {
       ),
       (
         title: '在线规则集',
-        subtitle: '按整包匹配，排在本地规则之后',
         rules: online,
         zone: RuleZone.online,
         open: _onlineOpen,
@@ -743,7 +741,6 @@ class _RulesTabState extends State<RulesTab> {
       ),
       (
         title: 'GEO 数据',
-        subtitle: 'GEOSITE / GEOIP，离线命中，排在规则集之后',
         rules: geo,
         zone: RuleZone.geo,
         open: _geoOpen,
@@ -752,7 +749,6 @@ class _RulesTabState extends State<RulesTab> {
       ),
       (
         title: '兜底规则',
-        subtitle: 'MATCH / FINAL，必须在最后',
         rules: terminal,
         zone: RuleZone.terminal,
         open: _terminalOpen,
@@ -774,7 +770,6 @@ class _RulesTabState extends State<RulesTab> {
                 child: _buildDesktopZoneHeader(
                   context,
                   title: section.title,
-                  subtitle: section.subtitle,
                   count: section.rules.length,
                   zone: section.zone,
                   open: searching || section.open,
@@ -801,7 +796,6 @@ class _RulesTabState extends State<RulesTab> {
             if (searching || section.open)
               ..._zoneSlivers(
                 context,
-                subtitle: section.subtitle,
                 rules: section.rules,
                 zone: section.zone,
                 onlineOpen: section.zone == RuleZone.online,
@@ -817,7 +811,6 @@ class _RulesTabState extends State<RulesTab> {
   Widget _buildDesktopZoneHeader(
     BuildContext context, {
     required String title,
-    required String subtitle,
     required int count,
     required RuleZone zone,
     required bool open,
@@ -890,15 +883,15 @@ class _RulesTabState extends State<RulesTab> {
                               ),
                             ],
                           ),
-                          const SizedBox(height: 4),
-                          Text(
-                            zone == RuleZone.online && !open
-                                ? _onlineSummary
-                                : subtitle,
-                            style: hintStyle(context),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                          if (zone == RuleZone.online && !open) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              _onlineSummary,
+                              style: hintStyle(context),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -986,11 +979,10 @@ class _RulesTabState extends State<RulesTab> {
     child: Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
   );
 
-  /// 一个区的正文：说明/工具条是独立 sliver，规则行交给惰性
+  /// 一个区的正文：工具条是独立 sliver，规则行交给惰性
   /// [SliverReorderableList] —— 只构建可见行，500+ 条规则也不会一次性全建。
   List<Widget> _zoneSlivers(
     BuildContext context, {
-    required String subtitle,
     required List<RuleEntry> rules,
     required RuleZone zone,
     required bool onlineOpen,
@@ -1003,7 +995,6 @@ class _RulesTabState extends State<RulesTab> {
       SliverToBoxAdapter(
         child: _buildZoneIntro(
           context,
-          subtitle: subtitle,
           zone: zone,
           onlineOpen: onlineOpen,
           terminalLate: terminalLate,
@@ -1055,7 +1046,6 @@ class _RulesTabState extends State<RulesTab> {
 
   Widget _buildZoneIntro(
     BuildContext context, {
-    required String subtitle,
     required RuleZone zone,
     required bool onlineOpen,
     bool terminalLate = false,
@@ -1071,7 +1061,6 @@ class _RulesTabState extends State<RulesTab> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (!desktop) Text(subtitle, style: hintStyle(context)),
           if (zone == RuleZone.online && onlineOpen) ...[
             const SizedBox(height: Insets.sm),
             _onlineToolbar(context),

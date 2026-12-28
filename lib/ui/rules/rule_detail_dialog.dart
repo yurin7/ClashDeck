@@ -18,7 +18,6 @@ Future<void> showRuleDetailDialog(
     width: dialogWidthOf(context),
     builder: (ctx) => EditDialog(
       title: '规则详情',
-      subtitle: '行内只显示一行，完整内容在这里',
       confirmLabel: '关闭',
       showCancel: false,
       actions: [

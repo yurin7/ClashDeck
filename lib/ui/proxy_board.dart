@@ -911,7 +911,6 @@ class _ProxyBoardState extends State<ProxyBoard>
       children: [
         SectionTitle(
           title: 'PROXIES',
-          subtitle: '点行编辑，长按拖到组卡；左滑删除',
           icon: Icons.hub_outlined,
           trailing: Text(
             '${profile.proxies.length} 节点 · ${profile.groups.length} 组',
@@ -1100,18 +1099,15 @@ class _NodeListCardState extends State<_NodeListCard> {
                     ),
                 ],
               ),
-              const SizedBox(height: 4),
-              Text(
-                widget.testProgress ??
-                    (active
-                        ? '松手就从当前组移除'
-                        : widget.alwaysExpanded
-                        ? '点击编辑，拖到策略组添加成员'
-                        : (_expanded ? '点行编辑，长按拖到组卡' : '点这里展开；所有节点都在，不管有没有进组')),
-                style: widget.testProgress == null
-                    ? hintStyle(context)
-                    : mono(11, color: scheme.primary),
-              ),
+              if (widget.testProgress != null || active) ...[
+                const SizedBox(height: 4),
+                Text(
+                  widget.testProgress ?? '松手就从当前组移除',
+                  style: widget.testProgress == null
+                      ? hintStyle(context)
+                      : mono(11, color: scheme.primary),
+                ),
+              ],
               AnimatedSize(
                 duration: motion.expand,
                 curve: motion.enter,
@@ -1282,16 +1278,7 @@ class _GroupsToolRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return Row(
       children: [
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('策略组', style: display(14, weight: 700)),
-              const SizedBox(height: 2),
-              Text('把节点分组，规则按组切走', style: hintStyle(context)),
-            ],
-          ),
-        ),
+        Expanded(child: Text('策略组', style: display(14, weight: 700))),
         OutlinedButton.icon(
           onPressed: onCreate,
           icon: const Icon(Icons.create_new_folder_outlined, size: 18),

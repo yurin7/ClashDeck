@@ -368,7 +368,6 @@ class _SettingsPageState extends State<SettingsPage> {
                   children: [
                     _ChoiceRow<String>(
                       label: '模式',
-                      description: '规则：按 rules 走；全局：全部走代理；直连：全部直连',
                       value: state.mode,
                       items: const ['rule', 'global', 'direct'],
                       labelOf: (v) => switch (v) {
@@ -396,13 +395,12 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     _SwitchRow(
                       label: 'IPv6',
-                      description: '允许内核使用 IPv6；关闭可避免部分网络下的黑洞',
+                      description: '关闭可避免部分网络下的黑洞',
                       value: state.ipv6,
                       onChanged: (v) => _apply(() => state.setIpv6(v)),
                     ),
                     _ChoiceRow<String>(
                       label: '日志级别',
-                      description: 'debug 会写更多行',
                       value: state.logLevel,
                       items: const [
                         'silent',
@@ -511,7 +509,6 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                     _ActionRow(
                       label: '订阅地址导入',
-                      description: '从 URL 拉取，生成一份新配置',
                       icon: Icons.link,
                       onTap: () => _run(widget.onImportUrl),
                     ),
@@ -677,7 +674,7 @@ class _SwitchRow extends StatelessWidget {
 class _ChoiceRow<T> extends StatelessWidget {
   const _ChoiceRow({
     required this.label,
-    required this.description,
+    this.description = '',
     required this.value,
     required this.items,
     required this.labelOf,
@@ -707,8 +704,10 @@ class _ChoiceRow<T> extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(label, style: display(14, weight: 600)),
-                const SizedBox(height: 2),
-                Text(description, style: hintStyle(context)),
+                if (description.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(description, style: hintStyle(context)),
+                ],
               ],
             ),
           ),
@@ -779,7 +778,7 @@ class _ValueRow extends StatelessWidget {
 class _ActionRow extends StatelessWidget {
   const _ActionRow({
     required this.label,
-    required this.description,
+    this.description = '',
     required this.icon,
     required this.onTap,
     this.enabled = true,
@@ -814,8 +813,10 @@ class _ActionRow extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(label, style: display(14, weight: 600)),
-                    const SizedBox(height: 2),
-                    Text(description, style: hintStyle(context)),
+                    if (description.isNotEmpty) ...[
+                      const SizedBox(height: 2),
+                      Text(description, style: hintStyle(context)),
+                    ],
                   ],
                 ),
               ),

@@ -8,8 +8,8 @@
 
 ## GitHub 发布
 
-- 每轮应用更新完成后，提交本轮改动并推送到 GitHub 的 `main`。
-- 推送与 `pubspec.yaml` 版本名对应的 `v<版本名>` 标签，等待正式 Release 发布并确认 `arm64-v8a` 和 `x86_64` 的 APK 都可下载。
+- 每轮应用更新完成后，提交本轮改动并推送到 GitHub 的 `main`（自动打包 nightly 开发版）。
+- 把 `main` 合并到 `release` 分支：`release` 分支按 `pubspec.yaml` 版本名自动打正式包并建 `v<版本名>` 标签，等待正式 Release 发布并确认 `arm64-v8a` 和 `x86_64` 的 APK 都可下载。
 
 ## 构建与检查
 

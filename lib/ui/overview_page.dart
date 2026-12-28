@@ -289,8 +289,6 @@ class _QuickControls extends StatelessWidget {
               onChanged();
             },
           ),
-          const SizedBox(height: Insets.sm),
-          Text(state.app.proxyMode.description, style: hintStyle(context)),
           AnimatedSize(
             duration: Motion.of(context).arrow,
             curve: Curves.easeOutCubic,
@@ -312,8 +310,6 @@ class _QuickControls extends StatelessWidget {
                           onChanged();
                         },
                       ),
-                      const SizedBox(height: Insets.xs),
-                      Text('默认 gvisor，切换后重启内核生效。', style: hintStyle(context)),
                     ],
                   )
                 : const SizedBox(width: double.infinity),

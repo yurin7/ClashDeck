@@ -14,7 +14,9 @@ import '../core/yaml/yaml_doc.dart';
 import '../data/app_prefs.dart';
 import '../data/profile_store.dart';
 import '../runtime/runtime_controller.dart';
+import '../runtime/windows_connections.dart';
 import '../state/settings_state.dart';
+import 'connections_page.dart';
 import 'editor_page.dart';
 import 'home_page.dart';
 import '../core/edit/config_ops.dart';
@@ -34,7 +36,7 @@ import 'navigation.dart';
 import './widgets/text_input_dialog.dart';
 import 'motion.dart';
 
-/// 三页壳：概览 / 配置 / 设置，底部悬浮岛切换。
+/// 四页壳（概览 / 配置 / 连接 / 设置），底部悬浮岛切换。
 ///
 /// 这里是唯一持有 [RuntimeController] 的地方——概览页和设置页看到的必须是
 /// 同一个内核实例，否则两页各起一个轮询、状态还会互相覆盖。
@@ -75,6 +77,8 @@ class _AppShellState extends State<AppShell>
 
   SettingsState? _settings;
   late final RuntimeController _runtime;
+  late final WindowsConnectionMonitor _connections;
+  late final AppLifecycleListener _lifecycle;
   bool _ready = false;
   String? _error;
   DateTime? _lastSubscriptionUpdate;
@@ -102,12 +106,24 @@ class _AppShellState extends State<AppShell>
         unawaited(settings.setGlobalNode(null));
       },
     );
+    _connections = WindowsConnectionMonitor(_runtime, _activeGroupNames);
+    _lifecycle = AppLifecycleListener(
+      onStateChange: (state) {
+        _connections.setAppActive(state == AppLifecycleState.resumed);
+      },
+    );
     _pager = PageController()..addListener(_onPageChanged);
     _pulseReveal = AnimationController(
       vsync: this,
       duration: Motion.normal.expand,
     );
     unawaited(_boot());
+  }
+
+  Set<String> _activeGroupNames() {
+    final doc = _settings?.doc;
+    if (doc == null) return const {'GLOBAL'};
+    return {...Profile.from(doc).groupNames, 'GLOBAL'};
   }
 
   void _onPageChanged() {
@@ -142,6 +158,8 @@ class _AppShellState extends State<AppShell>
 
   @override
   void dispose() {
+    _lifecycle.dispose();
+    _connections.dispose();
     _pulseReveal.dispose();
     _pager.dispose();
     _settings?.removeListener(_onSettingsChanged);
@@ -717,7 +735,7 @@ class _AppShellState extends State<AppShell>
             // 避免两层争抢同一次拖拽导致抽屉滑到一半被判定为翻页。
             PulseSwipeArea(
               index: _index,
-              pageCount: 3,
+              pageCount: 4,
               reveal: _pulseReveal,
               onOpenPulse: _beginPulse,
               onSettle: (open) => unawaited(_settlePulse(open ? 1 : 0)),
@@ -760,6 +778,17 @@ class _AppShellState extends State<AppShell>
                         runtime: _runtime,
                         autoSave: _settings?.autoSave ?? false,
                         bottomInset: _bottomInset,
+                      ),
+                    ),
+                    _KeepAlivePage(
+                      child: SafeArea(
+                        bottom: false,
+                        child: ConnectionsPage(
+                          monitor: _connections,
+                          visible: _index == 2 && !_pulseOpen,
+                          onOpenOverview: () => unawaited(_goTo(0)),
+                          bottomInset: _bottomInset,
+                        ),
                       ),
                     ),
                     _KeepAlivePage(
@@ -838,7 +867,7 @@ class _AppShellState extends State<AppShell>
   }
 }
 
-/// 底部悬浮岛：三个入口，选中项走主色渐变。
+/// 底部悬浮岛：四个入口，选中项走主色渐变。
 class _FloatingIsland extends StatelessWidget {
   const _FloatingIsland({
     required this.height,
@@ -850,7 +879,7 @@ class _FloatingIsland extends StatelessWidget {
   final double height;
   final int index;
 
-  /// 连续的小数页号（0…2），滑动过程中高亮跟着手指走。
+  /// 连续的小数页号（0…3），滑动过程中高亮跟着手指走。
   final double page;
 
   final ValueChanged<int> onChanged;
@@ -858,6 +887,7 @@ class _FloatingIsland extends StatelessWidget {
   static const _items = <({IconData icon, String label})>[
     (icon: Icons.insights_outlined, label: '概览'),
     (icon: Icons.layers_outlined, label: '配置'),
+    (icon: Icons.swap_vert_rounded, label: '连接'),
     (icon: Icons.tune, label: '设置'),
   ];
 

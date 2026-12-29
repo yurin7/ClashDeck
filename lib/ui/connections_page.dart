@@ -336,54 +336,112 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
       body: (ctx) {
         final scheme = Theme.of(ctx).colorScheme;
         final semantic = ctx.semantic;
+        final outlineStyle = OutlinedButton.styleFrom(
+          minimumSize: const Size(0, 40),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        );
+        final dangerStyle = FilledButton.styleFrom(
+          minimumSize: const Size(0, 40),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          backgroundColor: semantic.danger,
+          foregroundColor: Colors.white,
+        );
+        final copyButton = OutlinedButton.icon(
+          style: outlineStyle,
+          onPressed: () {
+            Navigator.pop(ctx);
+            unawaited(_copyText(entry.destination, '目标地址'));
+          },
+          icon: const Icon(Icons.content_copy, size: 15),
+          label: const Text(
+            '复制地址',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        );
+        final processButton = OutlinedButton.icon(
+          style: outlineStyle,
+          onPressed: () {
+            Navigator.pop(ctx);
+            setState(() => _processFilter = entry.processFilterKey);
+          },
+          icon: const Icon(Icons.apps_outlined, size: 15),
+          label: const Text(
+            '筛此进程',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        );
+        final ruleButton = OutlinedButton.icon(
+          style: outlineStyle,
+          onPressed: () {
+            Navigator.pop(ctx);
+            setState(() => _ruleFilter = entry.ruleFilterKey);
+          },
+          icon: const Icon(Icons.alt_route, size: 15),
+          label: const Text(
+            '筛此规则',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        );
         return ListView(
           shrinkWrap: true,
           children: [
-            Wrap(
-              spacing: Insets.sm,
-              runSpacing: Insets.sm,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: () {
-                    Navigator.pop(ctx);
-                    unawaited(_copyText(entry.destination, '目标地址'));
-                  },
-                  icon: const Icon(Icons.content_copy, size: 15),
-                  label: const Text('复制地址'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () {
-                    Navigator.pop(ctx);
-                    setState(() => _processFilter = entry.processFilterKey);
-                  },
-                  icon: const Icon(Icons.apps_outlined, size: 15),
-                  label: const Text('筛此进程'),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () {
-                    Navigator.pop(ctx);
-                    setState(() => _ruleFilter = entry.ruleFilterKey);
-                  },
-                  icon: const Icon(Icons.alt_route, size: 15),
-                  label: const Text('筛此规则'),
-                ),
-                if (!_closed)
-                  FilledButton.icon(
-                    onPressed: _monitor.closing
-                        ? null
-                        : () {
-                            Navigator.pop(ctx);
-                            unawaited(_disconnect(id: entry.id));
-                          },
-                    style: FilledButton.styleFrom(
-                      backgroundColor: semantic.danger,
-                      foregroundColor: Colors.white,
-                    ),
-                    icon: const Icon(Icons.link_off, size: 15),
-                    label: const Text('断开连接'),
+            if (!_closed)
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(child: copyButton),
+                      const SizedBox(width: Insets.sm),
+                      Expanded(child: processButton),
+                    ],
                   ),
-              ],
-            ),
+                  const SizedBox(height: Insets.sm),
+                  Row(
+                    children: [
+                      Expanded(child: ruleButton),
+                      const SizedBox(width: Insets.sm),
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: _monitor.closing
+                              ? null
+                              : () {
+                                  Navigator.pop(ctx);
+                                  unawaited(_disconnect(id: entry.id));
+                                },
+                          style: dangerStyle,
+                          icon: const Icon(Icons.link_off, size: 15),
+                          label: const Text(
+                            '断开连接',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              )
+            else
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(child: processButton),
+                      const SizedBox(width: Insets.sm),
+                      Expanded(child: ruleButton),
+                    ],
+                  ),
+                  const SizedBox(height: Insets.sm),
+                  copyButton,
+                ],
+              ),
             const SizedBox(height: Insets.lg),
             _detailRow(ctx, '进程 / 应用', processExtra),
             if (entry.processPath.isNotEmpty &&
@@ -552,7 +610,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
             children: [
               _headerBar(context, scheme, semantic, history),
               const SizedBox(height: Insets.md),
-              _controlStrip(context, scheme, semantic, history, all.isEmpty),
+              _controlStrip(context, scheme, semantic, history),
               const SizedBox(height: Insets.sm),
               _filterCard(
                 context,
@@ -562,9 +620,17 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
                 ruleLabel: currentRuleLabel,
                 processOptions: processOptions,
                 ruleOptions: ruleOptions,
-                matchedCount: entries.length,
-                totalCount: all.length,
               ),
+              if (_shouldShowListActionBar(all.isEmpty)) ...[
+                const SizedBox(height: Insets.sm),
+                _listActionBar(
+                  context,
+                  scheme,
+                  matchedCount: entries.length,
+                  totalCount: all.length,
+                  empty: all.isEmpty,
+                ),
+              ],
             ],
           ),
         ),
@@ -665,47 +731,61 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
     ],
   );
 
+  bool _shouldShowListActionBar(bool empty) =>
+      (!_closed && _monitor.running) ||
+      (_closed && !empty) ||
+      _hasActiveFilters ||
+      (_monitor.stale && !_closed);
+
   Widget _controlStrip(
     BuildContext context,
     ColorScheme scheme,
     SemanticColors semantic,
     WindowsConnectionHistory history,
-    bool empty,
   ) {
     final motion = Motion.of(context);
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: Row(
-        children: [
-          Container(
-            padding: const EdgeInsets.all(3),
-            decoration: BoxDecoration(
-              color: scheme.surfaceContainerLow,
-              borderRadius: BorderRadius.circular(Radiuses.sm),
-              border: Border.all(color: scheme.outlineVariant),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _tabPill(
-                  label: '活跃 ${history.open.length}',
-                  selected: !_closed,
-                  motion: motion,
-                  scheme: scheme,
-                  onTap: () => setState(() => _closed = false),
-                ),
-                const SizedBox(width: 3),
-                _tabPill(
-                  label: '已关闭 ${history.closed.length}',
-                  selected: _closed,
-                  motion: motion,
-                  scheme: scheme,
-                  onTap: () => setState(() => _closed = true),
-                ),
-              ],
+    final showPause = _monitor.running && !_closed;
+    return Row(
+      children: [
+        Expanded(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Container(
+              padding: const EdgeInsets.all(3),
+              decoration: BoxDecoration(
+                color: scheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(Radiuses.sm),
+                border: Border.all(color: scheme.outlineVariant),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: _tabPill(
+                      label: '活跃 ${history.open.length}',
+                      selected: !_closed,
+                      motion: motion,
+                      scheme: scheme,
+                      onTap: () => setState(() => _closed = false),
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Flexible(
+                    child: _tabPill(
+                      label: '已关闭 ${history.closed.length}',
+                      selected: _closed,
+                      motion: motion,
+                      scheme: scheme,
+                      onTap: () => setState(() => _closed = true),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
-          const SizedBox(width: Insets.sm),
+        ),
+        const SizedBox(width: Insets.sm),
+        if (showPause) ...[
           _actionPill(
             context,
             icon: _monitor.paused
@@ -714,37 +794,81 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
             label: _monitor.paused ? '继续' : '暂停',
             highlighted: _monitor.paused,
             highlightColor: semantic.warn,
-            onTap: _monitor.running ? _monitor.togglePaused : null,
+            onTap: _monitor.togglePaused,
           ),
           const SizedBox(width: 6),
+        ],
+        _actionPill(
+          context,
+          icon: Icons.sort_rounded,
+          label: _order.label,
+          highlighted: _order != ConnectionSortOrder.time,
+          highlightColor: scheme.primary,
+          onTap: _pickSortOrder,
+        ),
+      ],
+    );
+  }
+
+  Widget _listActionBar(
+    BuildContext context,
+    ColorScheme scheme, {
+    required int matchedCount,
+    required int totalCount,
+    required bool empty,
+  }) {
+    final staleSuffix = _monitor.stale && !_closed && !_monitor.paused
+        ? ' · 采样暂未更新'
+        : '';
+    final summary = _hasActiveFilters
+        ? '显示 $matchedCount / $totalCount 条连接$staleSuffix'
+        : _monitor.stale && !_closed && !_monitor.paused
+        ? '采样暂未更新'
+        : _closed
+        ? '已关闭 $totalCount 条连接'
+        : '活跃连接 $totalCount 条';
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            summary,
+            style: mono(11.5, color: scheme.onSurfaceVariant),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        if (_hasActiveFilters) ...[
+          AppInkWell(
+            borderRadius: BorderRadius.circular(Radiuses.xs),
+            onTap: _resetFilters,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              child: Text(
+                '重置筛选',
+                style: display(11.5, weight: 600, color: scheme.primary),
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+        ],
+        if (_closed && !empty)
           _actionPill(
             context,
-            icon: Icons.sort_rounded,
-            label: _order.label,
-            highlighted: _order != ConnectionSortOrder.time,
-            highlightColor: scheme.primary,
-            onTap: _pickSortOrder,
+            icon: Icons.delete_sweep_outlined,
+            label: '清空记录',
+            compact: true,
+            onTap: _monitor.clearClosed,
+          )
+        else if (!_closed && _monitor.running)
+          _actionPill(
+            context,
+            icon: Icons.close_rounded,
+            label: '关闭全部',
+            filledDanger: true,
+            compact: true,
+            onTap: empty || _monitor.closing ? null : () => _disconnect(),
           ),
-          const SizedBox(width: 6),
-          if (_closed)
-            _actionPill(
-              context,
-              icon: Icons.delete_sweep_outlined,
-              label: '清空',
-              onTap: empty ? null : _monitor.clearClosed,
-            )
-          else
-            _actionPill(
-              context,
-              icon: Icons.close_rounded,
-              label: '关闭全部',
-              filledDanger: true,
-              onTap: empty || _monitor.closing || !_monitor.running
-                  ? null
-                  : () => _disconnect(),
-            ),
-        ],
-      ),
+      ],
     );
   }
 
@@ -770,9 +894,11 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
       borderRadius: BorderRadius.circular(Radiuses.xs + 1),
       onTap: onTap,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
         child: Text(
           label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: display(
             12,
             weight: 600,
@@ -791,6 +917,7 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
     bool highlighted = false,
     Color? highlightColor,
     bool filledDanger = false,
+    bool compact = false,
   }) {
     final scheme = Theme.of(context).colorScheme;
     final enabled = onTap != null;
@@ -824,13 +951,19 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
         borderRadius: BorderRadius.circular(Radiuses.sm),
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 8 : 9,
+            vertical: compact ? 5 : 7,
+          ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(icon, size: 14, color: fg),
               const SizedBox(width: 4),
-              Text(label, style: display(12, weight: 600, color: fg)),
+              Text(
+                label,
+                style: display(compact ? 11.5 : 12, weight: 600, color: fg),
+              ),
             ],
           ),
         ),
@@ -846,8 +979,6 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
     required String ruleLabel,
     required Map<String, ({String label, int count})> processOptions,
     required Map<String, ({String label, int count})> ruleOptions,
-    required int matchedCount,
-    required int totalCount,
   }) {
     return AppCard(
       padding: const EdgeInsets.all(Insets.md),
@@ -909,21 +1040,17 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
             ],
           ),
           const SizedBox(height: Insets.sm),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                Text('范围', style: hintStyle(context)),
-                const SizedBox(width: Insets.sm),
-                _scopeChip(context, ConnectionSearchScope.all, '全部'),
-                const SizedBox(width: 6),
-                _scopeChip(context, ConnectionSearchScope.process, '进程'),
-                const SizedBox(width: 6),
-                _scopeChip(context, ConnectionSearchScope.rule, '规则'),
-                const SizedBox(width: 6),
-                _scopeChip(context, ConnectionSearchScope.host, 'IP / 网址'),
-              ],
-            ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text('范围', style: hintStyle(context)),
+              _scopeChip(context, ConnectionSearchScope.all, '全部'),
+              _scopeChip(context, ConnectionSearchScope.process, '进程'),
+              _scopeChip(context, ConnectionSearchScope.rule, '规则'),
+              _scopeChip(context, ConnectionSearchScope.host, 'IP / 网址'),
+            ],
           ),
           const SizedBox(height: Insets.sm),
           Row(
@@ -962,42 +1089,6 @@ class _ConnectionsPageState extends State<ConnectionsPage> {
               ),
             ],
           ),
-          if (_hasActiveFilters || (_monitor.stale && !_closed)) ...[
-            const SizedBox(height: Insets.sm),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    _monitor.stale && !_closed && !_monitor.paused
-                        ? '显示 $matchedCount / $totalCount 条 · 采样暂未更新'
-                        : '显示 $matchedCount / $totalCount 条连接',
-                    style: mono(11, color: scheme.onSurfaceVariant),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                if (_hasActiveFilters)
-                  AppInkWell(
-                    borderRadius: BorderRadius.circular(Radiuses.xs),
-                    onTap: _resetFilters,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
-                      ),
-                      child: Text(
-                        '重置筛选',
-                        style: display(
-                          11.5,
-                          weight: 600,
-                          color: scheme.primary,
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ],
         ],
       ),
     );

@@ -76,8 +76,16 @@ object MihomoCore {
      * @param configFile `-f` 参数（运行期生成的配置，里面写着 `tun.file-descriptor: <tunFd>`）
      * @param tunFd VpnService 建立并 detach 出来的 TUN fd
      * @param protectSocket system / mixed 出站套接字的 Android VPN 保护入口
+     * @param processSocket Android 连接进程/包名解析入口
      */
-    fun start(binary: File, workDir: File, configFile: File, tunFd: Int, protectSocket: String? = null): String? {
+    fun start(
+        binary: File,
+        workDir: File,
+        configFile: File,
+        tunFd: Int,
+        protectSocket: String? = null,
+        processSocket: String? = null,
+    ): String? {
         synchronized(lifecycleLock) {
             if (isRunning) return "内核已在运行"
             if (!binary.exists()) return "找不到内核文件：${binary.absolutePath}"
@@ -87,14 +95,19 @@ object MihomoCore {
 
             val logFile = File(workDir, LOG_FILE_NAME)
             logFile.delete()
-            val baseArgs = arrayOf(
+            val args = mutableListOf(
                 binary.absolutePath,
                 "-d", workDir.absolutePath,
                 "-f", configFile.absolutePath,
             )
-            val argv = if (protectSocket == null) baseArgs else
-                baseArgs + arrayOf("-clashdeck-protect-socket", protectSocket)
-            log("启动内核：" + baseArgs.joinToString(" ") + "（fd=" + tunFd + "）")
+            log("启动内核：" + args.joinToString(" ") + "（fd=" + tunFd + "）")
+            if (protectSocket != null) {
+                args += listOf("-clashdeck-protect-socket", protectSocket)
+            }
+            if (processSocket != null) {
+                args += listOf("-clashdeck-process-socket", processSocket)
+            }
+            val argv = args.toTypedArray()
 
             val spawned = try {
                 NativeSpawn.spawn(

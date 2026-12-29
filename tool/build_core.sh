@@ -94,7 +94,7 @@ for abi in $ABIS; do
   esac
   mkdir -p "$(dirname "$dest")"
   echo "    $abi (GOARCH=$arch) -> $dest"
-  GOARCH="$arch" go build -tags with_gvisor -trimpath -ldflags '-s -w' -o "$dest" .
+  GOARCH="$arch" go build -tags "with_gvisor,cmfa" -trimpath -ldflags '-s -w' -o "$dest" .
 done
 
 cd "$ROOT"

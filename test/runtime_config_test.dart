@@ -167,4 +167,19 @@ rules:
     final srcProxies = (source.plainAt(['proxies']) as List).cast<Map>();
     expect(srcProxies.first.containsKey('handshake-timeout'), isFalse);
   });
+
+  test('Android 运行配置默认开启 find-process-mode: always 并尊重用户显式配置', () {
+    final defaulted = YamlDoc.parse(
+      RuntimeConfig.buildRuntimeYaml(YamlDoc.parse(base), tunFileDescriptor: 7),
+    );
+    expect(defaulted.plainAt(['find-process-mode']), 'always');
+
+    final explicitOff = YamlDoc.parse(
+      RuntimeConfig.buildRuntimeYaml(
+        YamlDoc.parse('$base\nfind-process-mode: off\n'),
+        tunFileDescriptor: 7,
+      ),
+    );
+    expect(explicitOff.plainAt(['find-process-mode']), 'off');
+  });
 }

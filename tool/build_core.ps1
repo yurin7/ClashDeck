@@ -92,7 +92,7 @@ try {
     New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
     Write-Host "编译 $abi (GOARCH=$arch) -> $dest"
     $env:GOARCH = $arch
-    & go build -tags with_gvisor -trimpath -ldflags '-s -w' -o $dest .
+    & go build -tags 'with_gvisor,cmfa' -trimpath -ldflags '-s -w' -o $dest .
     if ($LASTEXITCODE -ne 0) { throw "go build 失败：$abi" }
     $size = (Get-Item $dest).Length
     Write-Host ("  完成：{0:N0} 字节" -f $size)

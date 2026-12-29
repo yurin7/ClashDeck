@@ -1,5 +1,13 @@
 # 更新日志
 
+## [0.4.6] - 2026-12-29
+
+### Fixed
+
+- 修复 Android 实时连接页面所有连接均显示「未知进程」的问题：内核构建启用 `cmfa` 标签并新增 `-clashdeck-process-socket` 本地解析钩子，Android 端通过 `ConnectivityManager.getConnectionOwnerUid` 与 `PackageManager`（补充 `QUERY_ALL_PACKAGES` 权限）解析真实应用名称、包名与 UID，并为 Android 默认注入 `find-process-mode: always`。
+- 优化手机端实时连接页顶部控制栏交互：取消横向滚动与截断按钮，改为固定左右分布；将「关闭全部」移至列表上方状态栏并仅在内核运行时的活跃页显示完整文案（已关闭页有记录时显示「清空记录」）。
+- 优化连接详情抽屉操作按钮布局：四个操作按钮改为 2×2 等宽对称网格排布（已关闭连接为上方 2 等宽 + 下方通栏「复制地址」）。
+
 ## [0.4.4] - 2026-12-28
 
 ### Changed

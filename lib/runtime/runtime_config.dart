@@ -162,9 +162,8 @@ class RuntimeConfig {
     // Android / Linux 环境下部分 Wi-Fi 与蜂窝驱动开启 GSO/ECN 会导致 QUIC UDP 静默丢包。
     next = _setIfAbsent(next, ['experimental', 'quic-go-disable-gso'], true);
     next = _setIfAbsent(next, ['experimental', 'quic-go-disable-ecn'], true);
-    if (windows) {
-      next = _setIfAbsent(next, ['find-process-mode'], 'always');
-    }
+    // Android 通过 CoreProcessResolver 解析包名，Windows 通过本地内核查询进程名。
+    next = _setIfAbsent(next, ['find-process-mode'], 'always');
 
     if (tunFileDescriptor > 0) {
       // fd 由系统 VpnService 提供：v4 地址由内核从 fake-ip-range 推导（写

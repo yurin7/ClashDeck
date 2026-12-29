@@ -178,20 +178,19 @@ void main() {
     await tester.tap(find.text('已关闭 1'));
     await tester.pump();
     expect(find.text('closed.example.com:443'), findsOneWidget);
+    expect(find.text('暂停'), findsNothing);
+    expect(find.text('关闭全部'), findsNothing);
 
-    await tester.ensureVisible(find.text('清空'));
-    await tester.pump();
-    await tester.tap(find.text('清空'));
+    await tester.tap(find.text('清空记录'));
     await tester.pump();
     expect(find.text('已关闭 0'), findsOneWidget);
     expect(find.text('暂无已关闭连接'), findsOneWidget);
+    expect(find.text('清空记录'), findsNothing);
 
     await tester.tap(find.text('活跃 3'));
     await tester.pump();
     expect(find.text('business-ad.cdn-go.cn:443'), findsOneWidget);
 
-    await tester.ensureVisible(find.text('暂停'));
-    await tester.pump();
     await tester.tap(find.text('暂停'));
     await tester.pump();
     expect(harness.monitor.paused, isTrue);
@@ -208,17 +207,27 @@ void main() {
     await _disposePage(tester, harness);
   });
 
-  testWidgets('空闲态：内核未运行与前往概览启动', (tester) async {
+  testWidgets('空闲态：内核未运行、隐藏关闭全部与暂停，且无横向滚动控制栏', (tester) async {
     var opened = 0;
     final harness = await _pumpPage(
       tester,
       running: false,
       seed: false,
+      size: const Size(360, 800),
       onOpenOverview: () => opened += 1,
     );
 
     expect(find.text('内核未运行'), findsOneWidget);
     expect(find.text('前往概览启动'), findsOneWidget);
+    expect(find.text('关闭全部'), findsNothing);
+    expect(find.text('暂停'), findsNothing);
+    expect(
+      find.byWidgetPredicate(
+        (w) =>
+            w is SingleChildScrollView && w.scrollDirection == Axis.horizontal,
+      ),
+      findsNothing,
+    );
 
     await tester.tap(find.text('前往概览启动'));
     await tester.pump();
@@ -228,16 +237,40 @@ void main() {
     await _disposePage(tester, harness);
   });
 
-  testWidgets('详情 sheet 与关闭全部确认框', (tester) async {
-    final harness = await _pumpPage(tester);
+  testWidgets('详情 sheet 2x2 对称按钮与关闭全部确认框（含 360px 窄屏）', (tester) async {
+    final harness = await _pumpPage(tester, size: const Size(360, 800));
+
+    expect(
+      find.byWidgetPredicate(
+        (w) =>
+            w is SingleChildScrollView && w.scrollDirection == Axis.horizontal,
+      ),
+      findsNothing,
+    );
 
     await tester.tap(find.text('chatgpt.com:443'));
     await _settle(tester);
 
-    expect(find.text('筛此进程'), findsOneWidget);
-    expect(find.text('筛此规则'), findsOneWidget);
-    expect(find.text('复制地址'), findsOneWidget);
-    expect(find.text('断开连接'), findsOneWidget);
+    final copyBtn = find.widgetWithText(OutlinedButton, '复制地址');
+    final procBtn = find.widgetWithText(OutlinedButton, '筛此进程');
+    final ruleBtn = find.widgetWithText(OutlinedButton, '筛此规则');
+    final closeBtn = find.widgetWithText(FilledButton, '断开连接');
+    expect(copyBtn, findsOneWidget);
+    expect(procBtn, findsOneWidget);
+    expect(ruleBtn, findsOneWidget);
+    expect(closeBtn, findsOneWidget);
+
+    final copyRect = tester.getRect(copyBtn);
+    final procRect = tester.getRect(procBtn);
+    final ruleRect = tester.getRect(ruleBtn);
+    final closeRect = tester.getRect(closeBtn);
+    expect((copyRect.top - procRect.top).abs(), lessThan(1.0));
+    expect((ruleRect.top - closeRect.top).abs(), lessThan(1.0));
+    expect(ruleRect.top, greaterThan(copyRect.bottom));
+    expect((copyRect.width - procRect.width).abs(), lessThan(1.0));
+    expect((ruleRect.width - closeRect.width).abs(), lessThan(1.0));
+    expect((copyRect.left - ruleRect.left).abs(), lessThan(1.0));
+    expect((procRect.right - closeRect.right).abs(), lessThan(1.0));
 
     final detailScrollable = find
         .descendant(
@@ -269,8 +302,6 @@ void main() {
     await tester.pump();
     expect(find.text('business-ad.cdn-go.cn:443'), findsOneWidget);
 
-    await tester.ensureVisible(find.text('关闭全部'));
-    await tester.pump();
     await tester.tap(find.text('关闭全部'));
     await _settle(tester);
     expect(find.text('关闭全部活跃连接？'), findsOneWidget);
@@ -299,9 +330,10 @@ Future<_PageHarness> _pumpPage(
   WidgetTester tester, {
   bool running = true,
   bool seed = true,
+  Size size = const Size(390, 844),
   VoidCallback? onOpenOverview,
 }) async {
-  tester.view.physicalSize = const Size(390, 844);
+  tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.reset);
 

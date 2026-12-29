@@ -125,6 +125,8 @@ class ClashVpnService : VpnService() {
     @Volatile
     private var socketProtector: CoreSocketProtector? = null
     @Volatile
+    private var processResolver: CoreProcessResolver? = null
+    @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
     private var powerReceiver: BroadcastReceiver? = null
@@ -303,11 +305,13 @@ class ClashVpnService : VpnService() {
             // 仅代理端口模式：不建 TUN，内核只开 mixed-port / REST。
             if (proxyMode == "port") {
                 activeTunStack = null
+                val resolver = CoreProcessResolver(this)
+                processResolver = resolver
                 MihomoCore.log("仅代理端口模式：跳过 TUN")
                 RuntimeBridge.requestConfig(0, port, secret, tunStack) { yaml ->
                     lifecycleExecutor.execute {
                         if (bootGeneration.get() != gen) return@execute
-                        startCore(gen, workDir, yaml, 0, port, secret)
+                        startCore(gen, workDir, yaml, 0, port, secret, resolver = resolver)
                     }
                 }
                 return
@@ -327,12 +331,14 @@ class ClashVpnService : VpnService() {
             activeTunStack = tunStack
             val protector = if (systemTcp) CoreSocketProtector(this) else null
             socketProtector = protector
+            val resolver = CoreProcessResolver(this)
+            processResolver = resolver
             registerNetworkMonitor()
             MihomoCore.log("TUN 已建立，fd=$fd，协议栈=$tunStack")
             RuntimeBridge.requestConfig(fd, port, secret, tunStack) { yaml ->
                 lifecycleExecutor.execute {
                     if (bootGeneration.get() != gen) return@execute
-                    startCore(gen, workDir, yaml, fd, port, secret, protector)
+                    startCore(gen, workDir, yaml, fd, port, secret, protector, resolver)
                 }
             }
         } catch (t: Throwable) {
@@ -348,9 +354,11 @@ class ClashVpnService : VpnService() {
         port: Int,
         secret: String?,
         protector: CoreSocketProtector? = null,
+        resolver: CoreProcessResolver? = null,
     ) {
         try {
             if (bootGeneration.get() != gen) return
+            if (processResolver !== resolver) return
             if (tunFd > 0 && (this.tunFd != tunFd || socketProtector !== protector)) return
             // Flutter engine 不在（从磁贴 / 小组件冷启动）时拿不到 Dart 现算的
             // 配置：用 App 内启动时留下的 tpl + 本次真实 fd 回填。
@@ -370,7 +378,7 @@ class ClashVpnService : VpnService() {
             val configFile = File(workDir, "runtime.yaml")
             configFile.writeText(resolved)
             val binary = File(applicationInfo.nativeLibraryDir, "libmihomo.so")
-            val error = MihomoCore.start(binary, workDir, configFile, tunFd, protector?.name)
+            val error = MihomoCore.start(binary, workDir, configFile, tunFd, protector?.name, resolver?.name)
             if (error != null) {
                 fail(error)
             } else {
@@ -759,6 +767,9 @@ class ClashVpnService : VpnService() {
     }
 
     private fun closeTun() {
+        val resolver = processResolver
+        processResolver = null
+        resolver?.close()
         val protector = socketProtector
         socketProtector = null
         protector?.close()
